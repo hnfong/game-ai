@@ -288,7 +288,7 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
     for m in root_moves
   ]
 
-def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0):
+def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0, temperature: float = 0.0):
   game = games_cls()
   while moves := game.valid_moves():
     if evaluator is None and mcts_simulations <= 0:
@@ -330,8 +330,16 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           print(x)
         move = int(input("Enter move: "))
       else:
-        # Not sure whether this is correct...
-        move = moves[int(np.argmax(results))]
+        if not ask_for_input and temperature > 0:
+          # Softmax sampling over candidate scores, decaying temperature after opening
+          eff_temp = temperature if len(game.moves) < 8 else temperature * 0.35
+          logits = np.array(results, dtype=np.float64) / eff_temp
+          logits -= np.max(logits)
+          probs = np.exp(logits)
+          probs /= probs.sum()
+          move = moves[int(np.random.choice(len(moves), p=probs))]
+        else:
+          move = moves[int(np.argmax(results))]
 
         if ask_for_input:
           for x in zip(results, moves):

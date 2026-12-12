@@ -74,6 +74,7 @@ def train():
       return loss
 
   train_mcts_sims = int(os.environ.get("C4_TRAIN_MCTS_SIMS", "16"))
+  train_temp = float(os.environ.get("C4_TRAIN_TEMP", "0.25"))
 
   def train_step() -> Tensor:
     X_train = []
@@ -84,6 +85,7 @@ def train():
           Connect4,
           evaluator=lambda game, boards: evaluate_boards(model, game, boards),
           mcts_simulations=train_mcts_sims,
+          temperature=train_temp,
         )
       else:
         game = simulate_game(Connect4)
