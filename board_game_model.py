@@ -218,38 +218,78 @@ def train():
 
   safe_save(get_state_dict(model), CONNECT4_MODEL_PATH)
 
-def play_models(model1_path: str, model2_path: str, verbose: bool = True):
-  """Loads two models (`model1_path` plays first as player +1, `model2_path`
-  plays second as player -1) and plays a game of Connect4 between them."""
+def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: float = 0.1, seed: int = 0):
+  """Loads two models and plays `n_games` games of Connect4 between them,
+  alternating which model plays first (Player +1) and which plays second
+  (Player -1).
+
+  Since greedy `argmax` model evaluation is deterministic, for multi-game
+  series (`n_games > 1`) exact ties are broken randomly and a small epsilon
+  exploration (`eps`, default 0.1) is used so different trajectories are
+  sampled. Returns `(m1_wins, m2_wins, draws)`."""
   m1 = load_model(model1_path)
   m2 = load_model(model2_path)
-  models = {1: (model1_path, m1), -1: (model2_path, m2)}
-  game = Connect4()
-  while moves := game.valid_moves():
-    name, model = models[game.turn]
-    t = []
-    for move in moves:
-      game.make_move(move)
-      if game.turn == -1:
-        t.append(game.board.copy())
+  rng = np.random.default_rng(seed)
+  m1_wins, m2_wins, draws = 0, 0, 0
+  m1_as_p1_wins, m1_as_p2_wins = 0, 0
+  m2_as_p1_wins, m2_as_p2_wins = 0, 0
+
+  for g_idx in range(n_games):
+    m1_is_p1 = (g_idx % 2 == 0)
+    models = {
+      1: (model1_path, m1) if m1_is_p1 else (model2_path, m2),
+      -1: (model2_path, m2) if m1_is_p1 else (model1_path, m1),
+    }
+    game = Connect4()
+    while moves := game.valid_moves():
+      name, model = models[game.turn]
+      t = []
+      for move in moves:
+        game.make_move(move)
+        if game.turn == -1:
+          t.append(game.board.copy())
+        else:
+          t.append((-game.board).copy())
+        game.unwind_move()
+      results = evaluate_boards(model, game, t)
+      if n_games > 1 and rng.random() < eps:
+        move = int(rng.choice(moves))
       else:
-        t.append((-game.board).copy())
-      game.unwind_move()
-    results = evaluate_boards(model, game, t)
-    move = moves[int(np.argmax(results))]
-    if verbose:
-      scores_str = ", ".join(f"{m}:{r:+.3f}" for r, m in zip(results, moves))
-      print(f"Player {game.turn:+d} ({name}) -> col {move}  [{scores_str}]")
-    game.make_move(move)
-    if winner := game.check_win():
-      if verbose:
+        max_val = np.max(results)
+        best = [moves[i] for i, r in enumerate(results) if np.isclose(r, max_val, atol=1e-6)]
+        move = best[0] if n_games == 1 else int(rng.choice(best))
+      if n_games == 1:
+        scores_str = ", ".join(f"{m}:{r:+.3f}" for r, m in zip(results, moves))
+        print(f"Player {game.turn:+d} ({name}) -> col {move}  [{scores_str}]")
+      game.make_move(move)
+      if winner := game.check_win():
+        if n_games == 1:
+          print(game)
+          print(f"Winner: Player {winner:+d} ({models[winner][0]}) in {len(game.moves)} moves")
+        if (winner == 1 and m1_is_p1) or (winner == -1 and not m1_is_p1):
+          m1_wins += 1
+          if m1_is_p1: m1_as_p1_wins += 1
+          else: m1_as_p2_wins += 1
+        else:
+          m2_wins += 1
+          if not m1_is_p1: m2_as_p1_wins += 1
+          else: m2_as_p2_wins += 1
+        break
+    else:
+      draws += 1
+      if n_games == 1:
         print(game)
-        print(f"Winner: Player {winner:+d} ({models[winner][0]}) in {len(game.moves)} moves")
-      return game, winner
-  if verbose:
-    print(game)
-    print(f"Draw in {len(game.moves)} moves")
-  return game, 0
+        print(f"Draw in {len(game.moves)} moves")
+
+  print(
+    f"Matchup ({n_games} games, eps={eps if n_games > 1 else 0.0}): "
+    f"{model1_path} wins {m1_wins}/{n_games} ({100*m1_wins/n_games:.1f}% "
+    f"[P1:{m1_as_p1_wins}, P2:{m1_as_p2_wins}]), "
+    f"{model2_path} wins {m2_wins}/{n_games} ({100*m2_wins/n_games:.1f}% "
+    f"[P1:{m2_as_p1_wins}, P2:{m2_as_p2_wins}]), "
+    f"draws {draws}/{n_games} ({100*draws/n_games:.1f}%)"
+  )
+  return m1_wins, m2_wins, draws
 
 def run(model_path: str = CONNECT4_MODEL_PATH):
   model = load_model(model_path)
@@ -279,7 +319,8 @@ def run(model_path: str = CONNECT4_MODEL_PATH):
 
 def main():
   if len(sys.argv) >= 3 and sys.argv[1] != "train":
-    play_models(sys.argv[1], sys.argv[2])
+    n_games = int(sys.argv[3]) if len(sys.argv) >= 4 else 100
+    play_models(sys.argv[1], sys.argv[2], n_games=n_games)
     return
   if not os.path.exists(CONNECT4_MODEL_PATH):
     train()
