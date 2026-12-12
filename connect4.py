@@ -142,13 +142,14 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False):
         move = int(input("Enter move: "))
       else:
         # Not sure whether this is correct...
-        f = np.argmax if game.turn == 1 else np.argmin
+        move = moves[int(np.argmax(results))]
 
-        move = moves[f(results)]
         if ask_for_input:
           for x in zip(results, moves):
             print(x)
           print(f"AI moves: {move}")
+        elif np.random.rand() < 0.2:
+          move = np.random.choice(moves)
 
     game.make_move(move)
     if game.check_win():

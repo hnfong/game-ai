@@ -1,5 +1,5 @@
 from typing import List, Callable
-from tinygrad import Tensor, TinyJit, nn, GlobalCounters
+from tinygrad import Tensor, TinyJit, nn, GlobalCounters, Context
 from tqdm import trange
 from tinygrad.nn.state import safe_save, safe_load, get_state_dict, load_state_dict
 
@@ -28,13 +28,13 @@ class MNistModel:
 class Connect4Model:
   def __init__(self):
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(1, 6, 2), Tensor.relu,
-      nn.Conv2d(6, 12, 2), Tensor.relu,
-      nn.Conv2d(12, 12, 2), Tensor.relu,
-      nn.BatchNorm2d(12), Tensor.max_pool2d,
+      nn.Conv2d(1, 24, 2), Tensor.relu,
+      nn.Conv2d(24, 48, 2), Tensor.relu,
+      nn.Conv2d(48, 48, 2), Tensor.relu,
+      nn.BatchNorm2d(48),
       lambda x: x.flatten(1),
-      nn.Linear(24, 8),
-      nn.Linear(8, 1),
+      nn.Linear(48 * 3 * 4, 48), Tensor.relu,
+      nn.Linear(48, 1),
       ]
 
   def __call__(self, x:Tensor) -> Tensor: return x.sequential(self.layers)
@@ -44,13 +44,28 @@ class Connect4Model:
       print(x.sequential(self.layers[:i+1]).shape)
 
 def evaluate_boards(model, game, boards):
+  if not hasattr(model, "_jit_eval"):
+    model._jit_eval = TinyJit(lambda x: model(x))
+  n = len(boards)
+  if n <= 7:
+    padded = np.zeros((7, 1, game.HEIGHT, game.WIDTH), dtype=np.float32)
+    padded[:n, 0] = boards
+    return np.array(model._jit_eval(Tensor(padded)).data()).reshape(-1)[:n]
   t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
   return np.array(model(t).data()).reshape(-1)
 
 def train():
   model = Connect4Model()
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
-  opt = nn.optim.Adam(nn.state.get_parameters(model), lr=0.0001)
+  opt = nn.optim.Adam(nn.state.get_parameters(model), lr=0.001)
+
+  @TinyJit
+  def _jit_step(X_t: Tensor, Y_t: Tensor) -> Tensor:
+    with Context(TRAINING=1):
+      opt.zero_grad()
+      loss = (model(X_t) - Y_t.reshape(-1, 1)).square().mean().backward()
+      opt.step()
+      return loss
 
   def train_step() -> Tensor:
     X_train = []
@@ -69,23 +84,19 @@ def train():
           y_value = winner*(move_idx/total_moves)
           Y_train.append(y_value)
           # print(total_moves, move_idx, y_value)
-          X_train.append(-board)
-          Y_train.append(-y_value)
-    with Tensor.train():
-      opt.zero_grad()
+          X_train.append(board[:, ::-1])
+          Y_train.append(y_value)
+          if total_moves - move_idx <= 1:
+            for _ in range(4):
+              X_train.append(board); Y_train.append(y_value)
+              X_train.append(board[:, ::-1]); Y_train.append(y_value)
+    idx = np.random.randint(0, len(X_train), size=256)
+    X_batch = np.array([X_train[j] for j in idx], dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
+    Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32)
+    return _jit_step(Tensor(X_batch), Tensor(Y_batch))
 
-
-      # Reshap X_train to (N, 1, 6, 7)
-      X_train = np.array(X_train).reshape(-1, 1, game.HEIGHT, game.WIDTH)
-
-      X_train = Tensor(X_train.astype(np.float32))
-      Y_train = Tensor(np.array(Y_train).astype(np.float32))
-
-      loss = (model(X_train) - Y_train).square().mean().backward()
-      opt.step()
-      return loss
-
-  for i in (t:=trange(1000)):
+  train_steps = int(os.environ.get("C4_TRAIN_STEPS", "2000"))
+  for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
     loss = train_step()
     print(loss.item())
