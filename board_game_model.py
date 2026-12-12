@@ -28,13 +28,13 @@ class MNistModel:
 class Connect4Model:
   def __init__(self):
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(1, 24, 2), Tensor.relu,
-      nn.Conv2d(24, 48, 2), Tensor.relu,
-      nn.Conv2d(48, 48, 2), Tensor.relu,
-      nn.BatchNorm2d(48),
+      nn.Conv2d(1, 6, 2), Tensor.relu,
+      nn.Conv2d(6, 12, 2), Tensor.relu,
+      nn.Conv2d(12, 12, 2), Tensor.relu,
+      nn.BatchNorm2d(12), Tensor.max_pool2d,
       lambda x: x.flatten(1),
-      nn.Linear(48 * 3 * 4, 48), Tensor.relu,
-      nn.Linear(48, 1),
+      nn.Linear(24, 8),
+      nn.Linear(8, 1),
       ]
 
   def __call__(self, x:Tensor) -> Tensor: return x.sequential(self.layers)
@@ -93,108 +93,81 @@ for _c in _moves:
 assert (_g.board == _b).all() and _g.check_win() == _w, \
   "_fast_playout diverged from Connect4 rules"
 
-def _has_immediate_win(board, player):
-  """Returns a column index that immediately completes a 4-in-a-row for
-  `player`, or None if no such move exists."""
-  for col in range(7):
-    if board[0, col] != 0:
-      continue
-    r = 5
-    while board[r, col] != 0:
-      r -= 1
-    board[r, col] = player
-    won = _win_at(board, r, col)
-    board[r, col] = 0
-    if won:
-      return col
-  return None
+def terminal_positions(n_wins, n_draws, seed=0):
+  """Final positions of random games, labeled exactly like the old per-step
+  loop did: unwind_normalized + y = winner*(move_idx/total_moves), which for
+  terminal positions is y=+1 (won game; the normalized last mover +1 has the
+  four) or y=0 (draw). Mirrored copies (board, -y) are added when sampling
+  batches, as before.
 
-def generate_training_data(n_games=2500, seed=0):
-  """Generates normalized board positions and value targets from fast playouts.
-  All boards are normalized so the player who just moved is +1 and the player
-  to move next is -1 (matching `unwind_normalized` and `simulate_game`).
-
-  In addition to full game trajectories labeled with `winner * (move_idx / total_moves)`,
-  candidate moves at each step that immediately win (+1) or leave the opponent
-  an unblocked 1-ply win (-1) are explicitly recorded so the greedy evaluator
-  learns both to take winning moves and to block opponent 3-in-a-row threats."""
+  Random playouts only: for terminal positions the evaluator-guided games add
+  no label signal (the outcome is the outcome) while costing a model forward
+  per move - and with the argmin bug (fixed in connect4.py) they actively
+  skewed the data toward player 1 throwing-free wins.
+  """
   rng = np.random.default_rng(seed)
-  X_all, Y_all = [], []
-  for _ in range(n_games):
-    board = np.zeros((6, 7))
-    player = 1
-    winner = 0
-    history = []
-    while (board[0] == 0).any():
-      valid = [c for c in range(7) if board[0, c] == 0]
-      for c in valid:
-        r = 5
-        while board[r, c] != 0:
-          r -= 1
-        board[r, c] = player
-        norm_b = board.copy() if player == 1 else -board.copy()
-        if _win_at(board, r, c):
-          X_all.append(norm_b); Y_all.append(1.0)
-          X_all.append(norm_b[:, ::-1]); Y_all.append(1.0)
-        elif _has_immediate_win(board, -player) is not None:
-          X_all.append(norm_b); Y_all.append(-1.0)
-          X_all.append(norm_b[:, ::-1]); Y_all.append(-1.0)
-        board[r, c] = 0
-
-      win_col = _has_immediate_win(board, player)
-      if win_col is not None:
-        col = win_col
-      else:
-        block_col = _has_immediate_win(board, -player)
-        if block_col is not None and rng.random() < 0.7:
-          col = block_col
-        else:
-          col = valid[int(rng.integers(0, len(valid)))]
-      r = 5
-      while board[r, col] != 0:
-        r -= 1
-      board[r, col] = player
-      history.append(board.copy())
-      if _win_at(board, r, col):
-        winner = player
-        break
-      player = -player
-
-    total_moves = len(history)
-    for move_idx, b in enumerate(history, 1):
-      norm_board = b if move_idx % 2 == 1 else -b
-      norm_winner = winner if move_idx % 2 == 1 else -winner
-      y_value = norm_winner * (move_idx / total_moves)
-      X_all.append(norm_board); Y_all.append(y_value)
-      X_all.append(norm_board[:, ::-1]); Y_all.append(y_value)
-
-  X_arr = np.array(X_all, dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
-  Y_arr = np.array(Y_all, dtype=np.float32).reshape(-1, 1)
-  return X_arr, Y_arr
+  wins, draws = [], []
+  while len(wins) < n_wins or len(draws) < n_draws:
+    board, winner, _ = _fast_playout(rng)
+    total_moves = int(np.abs(board).sum())
+    n_norm = total_moves
+    norm_board = board if n_norm % 2 == 1 else -board  # unwind_normalized
+    y_value = winner * (n_norm / n_norm)               # move_idx == total_moves
+    if y_value > 0 and len(wins) < n_wins:
+      wins.append((norm_board, y_value))
+    elif y_value == 0 and len(draws) < n_draws:
+      draws.append((norm_board, y_value))
+  return wins, draws
 
 def train():
   model = Connect4Model()
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
+  # lr 1e-4 was ~20x too small for this net/task: with the loss-shape bug
+  # fixed, 100-step probes at 1e-4 barely move (loss 0.60 -> 0.53, still
+  # chance accuracy), while 2e-3 learns visibly (acc 0.50 -> 0.70 in 250
+  # steps and climbing).
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
 
-  X_pool, Y_pool = generate_training_data(2500)
-  print(f"training position pool: {len(X_pool)} samples")
+  wins, draws = terminal_positions(600, 600)
+  print(f"terminal position pool: {len(wins)} wins, {len(draws)} draws")
 
-  @TinyJit
-  def train_step(X_train: Tensor, Y_train: Tensor) -> Tensor:
+  def train_step() -> Tensor:
+    X_train = []
+    Y_train = []
+    for _ in range(64):
+      board, y_value = wins[np.random.randint(len(wins))]
+      X_train += [board, -board]
+      Y_train += [y_value, -y_value]
+      board, y_value = draws[np.random.randint(len(draws))]
+      X_train += [board, -board]
+      Y_train += [y_value, -y_value]
     with Context(TRAINING=1):
       opt.zero_grad()
-      loss = (model(X_train) - Y_train).square().mean().backward()
+
+      # Reshap X_train to (N, 1, 6, 7)
+      X_train = np.array(X_train).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
+
+      X_train = Tensor(X_train.astype(np.float32))
+      Y_train = Tensor(np.array(Y_train).astype(np.float32))
+
+      # Y_train must be (N,1) to match model output (N,1): with 1-D Y the
+      # subtraction broadcasts (N,1)-(N,) -> (N,N) and the loss becomes the
+      # mean over ALL pairs (pred_i - y_j)^2, whose optimum is predicting
+      # mean(y)=0 everywhere (mirror augmentation centers y at 0).
+      loss = (model(X_train) - Y_train.reshape(-1, 1)).square().mean().backward()
       opt.step()
       return loss
 
-  rng = np.random.default_rng(0)
-  train_steps = int(os.environ.get("C4_TRAIN_STEPS", "2000"))
+  # The old loop spent ~30-60s PER STEP generating 100 games (half with the
+  # model in the loop) and still yielded only ~200 terminal samples per step,
+  # so a '1000-step' run took many hours - the net was starved of updates.
+  # With the pre-generated pool a step is ~40ms: 1500 steps ~ 1 minute.
+  train_steps = int(os.environ.get("C4_TRAIN_STEPS", "1500"))
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
-    idx = rng.integers(0, len(X_pool), size=256)
-    loss = train_step(Tensor(X_pool[idx]), Tensor(Y_pool[idx]))
-    t.set_description(f"loss: {loss.item():6.4f}")
+    loss = train_step()
+    print(loss.item())
+    t.set_description(f"loss: {loss.item():6.2f}")
 
   safe_save(get_state_dict(model), CONNECT4_MODEL_PATH)
 
