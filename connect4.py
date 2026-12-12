@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 class Game:
@@ -103,10 +104,194 @@ class Connect4(Game):
   def __str__(self):
     return str(self.board)
 
-def simulate_game(games_cls, evaluator=None, ask_for_input=False):
+
+class _MCTSNode:
+  __slots__ = ("parent", "move", "player_just_moved", "visits", "value_sum", "children", "untried_moves", "terminal_winner", "is_terminal", "proven")
+  def __init__(self, parent, move, player_just_moved, valid_moves=None, terminal_winner=0, is_terminal=False):
+    self.parent = parent
+    self.move = move
+    self.player_just_moved = player_just_moved
+    self.visits = 0
+    self.value_sum = 0.0
+    self.children = {}
+    self.untried_moves = list(valid_moves) if valid_moves is not None else []
+    self.terminal_winner = terminal_winner
+    self.is_terminal = is_terminal
+    if is_terminal:
+      self.proven = 1 if terminal_winner == player_just_moved else (-1 if terminal_winner == -player_just_moved else 0)
+    else:
+      self.proven = None
+
+  def mean_value(self) -> float:
+    if self.proven is not None:
+      return float(self.proven)
+    return self.value_sum / self.visits if self.visits > 0 else 0.0
+
+  def ucb_score(self, c_puct: float = 1.4) -> float:
+    return self.mean_value() + c_puct * math.sqrt(math.log(max(1, self.parent.visits)) / max(1, self.visits))
+
+
+def _update_proven(node: _MCTSNode):
+  """Propagates exact win/loss bounds up the MCTS tree:
+  - A node's value is from `node.player_just_moved`'s perspective.
+  - Its children are the opponent's replies (`ch.player_just_moved = -node.player_just_moved`).
+  - So if ANY child is a proven win (`+1`) for the opponent, `node` is a proven loss (`-1`)!
+  - If all valid replies are expanded and ALL are proven losses (`-1`) for the opponent, `node` is a proven win (`+1`)!"""
+  cur = node
+  while cur is not None and not cur.is_terminal:
+    if any(ch.proven == 1 for ch in cur.children.values()):
+      cur.proven = -1
+    elif not cur.untried_moves and cur.children and all(ch.proven == -1 for ch in cur.children.values()):
+      cur.proven = 1
+    else:
+      break
+    cur = cur.parent
+
+
+def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: float = 1.4):
+  """Runs `n_simulations` MCTS simulations from `game`'s current state using
+   only the generic `Game` interface (`valid_moves`, `make_move`, `unwind_move`,
+  `check_win`).
+
+  Leaf nodes are evaluated using `evaluator(game, [norm_board])` if provided,
+  otherwise a short 1-ply-winning random rollout. Returns a list of mean action
+  values `Q(root, m)` in `[-1, 1]` corresponding to `game.valid_moves()`."""
+  root_moves = game.valid_moves()
+  if not root_moves:
+    return []
+  root = _MCTSNode(None, None, -game.turn, valid_moves=root_moves)
+
+  # Ensure all root children are evaluated at least once first, in a single batch if evaluator is given
+  if evaluator is not None and n_simulations >= len(root_moves):
+    batch_boards = []
+    child_Order = []
+    for m in list(root.untried_moves):
+      root.untried_moves.remove(m)
+      mover = game.turn
+      game.make_move(m)
+      w = game.check_win()
+      sub_moves = [] if w else game.valid_moves()
+      is_term = bool(w) or not sub_moves
+      child = _MCTSNode(root, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
+      root.children[m] = child
+      if not is_term:
+        norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+        batch_boards.append(norm_b)
+        child_Order.append(child)
+      else:
+        v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
+        child.visits += 1
+        child.value_sum += v
+        root.visits += 1
+        root.value_sum -= v
+      game.unwind_move()
+    if batch_boards:
+      vals = evaluator(game, batch_boards)
+      for child, val in zip(child_Order, vals):
+        v = float(np.clip(val, -1.0, 1.0))
+        child.visits += 1
+        child.value_sum += v
+        root.visits += 1
+        root.value_sum -= v
+    _update_proven(root)
+    remaining_sims = max(0, n_simulations - len(root_moves))
+  else:
+    remaining_sims = n_simulations
+
+  for _ in range(remaining_sims):
+    if root.proven is not None:
+      break
+    node = root
+    depth = 0
+    # 1. Selection
+    while not node.is_terminal and not node.untried_moves and node.children:
+      unproven = [ch for ch in node.children.values() if ch.proven is None]
+      pool = unproven if unproven else list(node.children.values())
+      node = max(pool, key=lambda ch: ch.ucb_score(c_puct))
+      game.make_move(node.move)
+      depth += 1
+
+    # 2. Expansion (expand all children at once when evaluator is available for batched GPU eval!)
+    if not node.is_terminal and node.untried_moves:
+      if evaluator is not None:
+        batch_boards = []
+        eval_children = []
+        for m in list(node.untried_moves):
+          node.untried_moves.remove(m)
+          mover = game.turn
+          game.make_move(m)
+          w = game.check_win()
+          sub_moves = [] if w else game.valid_moves()
+          is_term = bool(w) or not sub_moves
+          ch = _MCTSNode(node, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
+          node.children[m] = ch
+          if not is_term:
+            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+            batch_boards.append(norm_b)
+            eval_children.append(ch)
+          else:
+            v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
+            ch.visits += 1
+            ch.value_sum += v
+          game.unwind_move()
+        if batch_boards:
+          vals = evaluator(game, batch_boards)
+          for ch, val in zip(eval_children, vals):
+            v = float(np.clip(val, -1.0, 1.0))
+            ch.visits += 1
+            ch.value_sum += v
+        _update_proven(node)
+        best_ch = max(node.children.values(), key=lambda ch: ch.mean_value())
+        v = -best_ch.mean_value()  # value for `node.player_just_moved`
+      else:
+        m = node.untried_moves.pop(np.random.randint(len(node.untried_moves)))
+        mover = game.turn
+        game.make_move(m)
+        depth += 1
+        w = game.check_win()
+        sub_moves = [] if w else game.valid_moves()
+        is_term = bool(w) or not sub_moves
+        node = _MCTSNode(node, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
+        node.parent.children[m] = node
+        _update_proven(node.parent)
+        if is_term:
+          v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
+        else:
+          r_depth = 0
+          w_roll = 0
+          while r_moves := game.valid_moves():
+            m_roll = r_moves[np.random.randint(len(r_moves))]
+            game.make_move(m_roll)
+            r_depth += 1
+            if w_roll := game.check_win():
+              break
+          for _ in range(r_depth):
+            game.unwind_move()
+          v = 1.0 if w_roll == mover else (-1.0 if w_roll == -mover else 0.0)
+    else:
+      v = node.mean_value()
+
+    # 3. Backpropagation
+    cur = node
+    cur_v = v
+    while cur is not None:
+      cur.visits += 1
+      cur.value_sum += cur_v
+      cur_v = -cur_v
+      cur = cur.parent
+
+    for _ in range(depth):
+      game.unwind_move()
+
+  return [
+    np.float32(root.children[m].mean_value()) if m in root.children else np.float32(0.0)
+    for m in root_moves
+  ]
+
+def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0):
   game = games_cls()
   while moves := game.valid_moves():
-    if evaluator is None:
+    if evaluator is None and mcts_simulations <= 0:
       if ask_for_input and game.turn == 1:
         print(game)
         move = int(input("Enter move: "))
@@ -123,20 +308,24 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False):
           game.unwind_move()
         move = np.random.choice(moves) if win is None else win
     else:
-      from tinygrad import Tensor, dtypes
-      t = []
-      for move in moves:
-        game.make_move(move)
-        if game.turn == -1:
-          t.append(game.board.copy())
-        else:
-          t.append((-game.board).copy())
-        game.unwind_move()
-      results = evaluator(game, t)
+      if mcts_simulations > 0:
+        results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
+      else:
+        from tinygrad import Tensor, dtypes
+        t = []
+        for move in moves:
+          game.make_move(move)
+          if game.turn == -1:
+            t.append(game.board.copy())
+          else:
+            t.append((-game.board).copy())
+          game.unwind_move()
+        results = evaluator(game, t)
       if ask_for_input and game.turn == 1:
         print(game)
-        print(evaluator(game, [game.board]))
-        print(evaluator(game, [-game.board]))
+        if evaluator is not None:
+          print(evaluator(game, [game.board]))
+          print(evaluator(game, [-game.board]))
         for x in zip(results, moves):
           print(x)
         move = int(input("Enter move: "))

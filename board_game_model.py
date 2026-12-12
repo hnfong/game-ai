@@ -8,7 +8,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 from tinygrad.helpers import fetch
 
-from connect4 import Connect4, simulate_game
+from connect4 import Connect4, simulate_game, mcts_evaluate_moves
 
 CONNECT4_MODEL_PATH = "connect4.model.safetensors"
 
@@ -73,12 +73,18 @@ def train():
       opt.step()
       return loss
 
+  train_mcts_sims = int(os.environ.get("C4_TRAIN_MCTS_SIMS", "16"))
+
   def train_step() -> Tensor:
     X_train = []
     Y_train = []
     for _ in range(10):
       if np.random.rand() < 0.5:
-        game = simulate_game(Connect4, evaluator=lambda game, boards: evaluate_boards(model, game, boards))
+        game = simulate_game(
+          Connect4,
+          evaluator=lambda game, boards: evaluate_boards(model, game, boards),
+          mcts_simulations=train_mcts_sims,
+        )
       else:
         game = simulate_game(Connect4)
 
@@ -113,9 +119,20 @@ def train():
 def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: float = 0.1, seed: int = 0):
   """Loads two models and plays `n_games` games of Connect4 between them,
   alternating which model plays first (Player +1) and which plays second
-  (Player -1). Returns `(m1_wins, m2_wins, draws)`."""
-  m1 = load_model(model1_path)
-  m2 = load_model(model2_path)
+  (Player -1).
+
+  Either model argument may optionally include a `:mcts` or `:mcts=<N>` suffix
+  (e.g. `orig_orig_fixed:mcts=40` vs `both_fixed`) to evaluate that model with
+  MCTS instead of 1-ply greedy evaluation. Returns `(m1_wins, m2_wins, draws)`."""
+  def _parse_spec(spec: str):
+    if ":mcts" in spec:
+      base, _, rest = spec.partition(":mcts")
+      sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("C4_MCTS_SIMS", "48"))
+      return spec, load_model(base), sims
+    return spec, load_model(spec), 0
+
+  name1, m1, sims1 = _parse_spec(model1_path)
+  name2, m2, sims2 = _parse_spec(model2_path)
   rng = np.random.default_rng(seed)
   m1_wins, m2_wins, draws = 0, 0, 0
   m1_as_p1_wins, m1_as_p2_wins = 0, 0
@@ -124,22 +141,33 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   for g_idx in range(n_games):
     m1_is_p1 = (g_idx % 2 == 0)
     models = {
-      1: (model1_path, m1) if m1_is_p1 else (model2_path, m2),
-      -1: (model2_path, m2) if m1_is_p1 else (model1_path, m1),
+      1: (name1, m1, sims1) if m1_is_p1 else (name2, m2, sims2),
+      -1: (name2, m2, sims2) if m1_is_p1 else (name1, m1, sims1),
     }
     game = Connect4()
+    if n_games > 1 and eps > 0:
+      for _ in range(2):
+        if m0 := game.valid_moves():
+          game.make_move(int(rng.choice(m0)))
     while moves := game.valid_moves():
-      name, model = models[game.turn]
-      t = []
-      for move in moves:
-        game.make_move(move)
-        if game.turn == -1:
-          t.append(game.board.copy())
-        else:
-          t.append((-game.board).copy())
-        game.unwind_move()
-      results = evaluate_boards(model, game, t)
-      if n_games > 1 and rng.random() < eps:
+      name, model, sims = models[game.turn]
+      if sims > 0:
+        results = mcts_evaluate_moves(
+          game,
+          evaluator=lambda g, b, _m=model: evaluate_boards(_m, g, b),
+          n_simulations=sims,
+        )
+      else:
+        t = []
+        for move in moves:
+          game.make_move(move)
+          if game.turn == -1:
+            t.append(game.board.copy())
+          else:
+            t.append((-game.board).copy())
+          game.unwind_move()
+        results = evaluate_boards(model, game, t)
+      if n_games > 1 and len(game.moves) < 6 and rng.random() < eps:
         move = int(rng.choice(moves))
       else:
         max_val = np.max(results)
@@ -170,20 +198,32 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
 
   print(
     f"Matchup ({n_games} games, eps={eps if n_games > 1 else 0.0}): "
-    f"{model1_path} wins {m1_wins}/{n_games} ({100*m1_wins/n_games:.1f}% "
+    f"{name1} wins {m1_wins}/{n_games} ({100*m1_wins/n_games:.1f}% "
     f"[P1:{m1_as_p1_wins}, P2:{m1_as_p2_wins}]), "
-    f"{model2_path} wins {m2_wins}/{n_games} ({100*m2_wins/n_games:.1f}% "
+    f"{name2} wins {m2_wins}/{n_games} ({100*m2_wins/n_games:.1f}% "
     f"[P1:{m2_as_p1_wins}, P2:{m2_as_p2_wins}]), "
     f"draws {draws}/{n_games} ({100*draws/n_games:.1f}%)"
   )
   return m1_wins, m2_wins, draws
 
 def run(model_path: str = CONNECT4_MODEL_PATH):
+  mcts_sims = int(os.environ.get("C4_MCTS_SIMS", "48"))
+  if ":mcts" in model_path:
+    model_path, _, rest = model_path.partition(":mcts")
+    mcts_sims = int(rest.lstrip("=")) if rest.lstrip("=") else 48
+  elif ":greedy" in model_path:
+    model_path, _, _ = model_path.partition(":greedy")
+    mcts_sims = 0
   model = load_model(model_path)
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
   if sys.stdin.isatty():
     game = Connect4()
-    game = simulate_game(Connect4, evaluator=lambda game, boards: evaluate_boards(model, game, boards), ask_for_input=True)
+    game = simulate_game(
+      Connect4,
+      evaluator=lambda game, boards: evaluate_boards(model, game, boards),
+      ask_for_input=True,
+      mcts_simulations=mcts_sims,
+    )
 
     print(game)
     print(game.check_win())
