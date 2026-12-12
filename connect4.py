@@ -141,16 +141,10 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False):
           print(x)
         move = int(input("Enter move: "))
       else:
-        # The model predicts the value for the player who JUST MOVED: the
-        # training boards are normalized so the last mover is +1 (see
-        # unwind_normalized), and results[i] evaluates the board after
-        # candidate move i, where the mover is the +1 in that frame. So the
-        # value is from the mover's perspective regardless of who is moving,
-        # and both players must take the argmax.
-        # (This used to be argmin when player -1 was to move, i.e. player 2
-        # deliberately picked its own worst move, both when playing and when
-        # generating its own training data.)
-        move = moves[int(np.argmax(results))]
+        # Not sure whether this is correct...
+        f = np.argmax if game.turn == 1 else np.argmin
+
+        move = moves[f(results)]
         if ask_for_input:
           for x in zip(results, moves):
             print(x)
@@ -162,6 +156,19 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False):
   return game
 
 def main():
+  """
+  game = Connect4()
+  for x in (0, 1, 1, 2, 3, 2, 2, 3, 4):
+    game.make_move(x)
+  game.show()
+  while True:
+
+    move = int(input())
+    game.make_move(move)
+    game.show()
+    print(game.check_win())
+    # print(game.valid_moves())
+    """
   g = simulate_game(Connect4)
   print(g)
   print("------------------------")
