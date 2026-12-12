@@ -31,9 +31,9 @@ class Connect4Model:
       nn.Conv2d(1, 6, 2), Tensor.relu,
       nn.Conv2d(6, 12, 2), Tensor.relu,
       nn.Conv2d(12, 12, 2), Tensor.relu,
-      nn.BatchNorm2d(12), Tensor.max_pool2d,
+      nn.BatchNorm2d(12),
       lambda x: x.flatten(1),
-      nn.Linear(24, 8),
+      nn.Linear(144, 8),
       nn.Linear(8, 1),
       ]
 
@@ -131,6 +131,14 @@ def train():
   wins, draws = terminal_positions(600, 600)
   print(f"terminal position pool: {len(wins)} wins, {len(draws)} draws")
 
+  @TinyJit
+  def _jit_step(X_t: Tensor, Y_t: Tensor) -> Tensor:
+    with Context(TRAINING=1):
+      opt.zero_grad()
+      loss = (model(X_t) - Y_t.reshape(-1, 1)).square().mean().backward()
+      opt.step()
+      return loss
+
   def train_step() -> Tensor:
     X_train = []
     Y_train = []
@@ -141,22 +149,8 @@ def train():
       board, y_value = draws[np.random.randint(len(draws))]
       X_train += [board, -board]
       Y_train += [y_value, -y_value]
-    with Context(TRAINING=1):
-      opt.zero_grad()
-
-      # Reshap X_train to (N, 1, 6, 7)
-      X_train = np.array(X_train).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
-
-      X_train = Tensor(X_train.astype(np.float32))
-      Y_train = Tensor(np.array(Y_train).astype(np.float32))
-
-      # Y_train must be (N,1) to match model output (N,1): with 1-D Y the
-      # subtraction broadcasts (N,1)-(N,) -> (N,N) and the loss becomes the
-      # mean over ALL pairs (pred_i - y_j)^2, whose optimum is predicting
-      # mean(y)=0 everywhere (mirror augmentation centers y at 0).
-      loss = (model(X_train) - Y_train.reshape(-1, 1)).square().mean().backward()
-      opt.step()
-      return loss
+    X_train = np.array(X_train).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
+    return _jit_step(Tensor(X_train.astype(np.float32)), Tensor(np.array(Y_train).astype(np.float32)))
 
   # The old loop spent ~30-60s PER STEP generating 100 games (half with the
   # model in the loop) and still yielded only ~200 terminal samples per step,
