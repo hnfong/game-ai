@@ -26,15 +26,17 @@ class MNistModel:
   def __call__(self, x:Tensor) -> Tensor: return x.sequential(self.layers)
 
 class Connect4Model:
-  def __init__(self):
+  def __init__(self, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True):
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(1, 6, 2), Tensor.relu,
-      nn.Conv2d(6, 12, 2), Tensor.relu,
-      nn.Conv2d(12, 12, 2), Tensor.relu,
-      nn.BatchNorm2d(12), Tensor.max_pool2d,
+      nn.Conv2d(1, c1, 2), Tensor.relu,
+      nn.Conv2d(c1, c2, 2), Tensor.relu,
+      nn.Conv2d(c2, c3, 2), Tensor.relu,
+      nn.BatchNorm2d(c3),
+      *([Tensor.max_pool2d] if pool else []),
       lambda x: x.flatten(1),
-      nn.Linear(24, 8),
-      nn.Linear(8, 1),
+      nn.Linear(c3 * (1 * 2 if pool else 3 * 4), h),
+      *([Tensor.relu] if h_relu else []),
+      nn.Linear(h, 1),
       ]
 
   def __call__(self, x:Tensor) -> Tensor: return x.sequential(self.layers)
@@ -42,6 +44,24 @@ class Connect4Model:
   def print_layer_shapes(self, x:Tensor):
     for i in range(len(self.layers)):
       print(x.sequential(self.layers[:i+1]).shape)
+
+def load_model(path: str) -> Connect4Model:
+  if not os.path.exists(path) and os.path.exists(f"{path}.model.safetensors"):
+    path = f"{path}.model.safetensors"
+  elif not os.path.exists(path) and os.path.exists(f"{path}.safetensors"):
+    path = f"{path}.safetensors"
+  state_dict = safe_load(path)
+  c1 = state_dict["layers.0.weight"].shape[0]
+  c2 = state_dict["layers.2.weight"].shape[0]
+  c3 = state_dict["layers.4.weight"].shape[0]
+  # With max_pool2d, the first Linear is at layers.9; without max_pool2d, it is at layers.8
+  pool = "layers.8.weight" not in state_dict
+  lin1_key = "layers.9.weight" if pool else "layers.8.weight"
+  h = state_dict[lin1_key].shape[0]
+  h_relu = "layers.10.weight" in state_dict and not pool
+  model = Connect4Model(c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu)
+  load_state_dict(model, state_dict)
+  return model
 
 def evaluate_boards(model, game, boards):
   t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
@@ -198,11 +218,42 @@ def train():
 
   safe_save(get_state_dict(model), CONNECT4_MODEL_PATH)
 
-def run():
-  model = Connect4Model()
+def play_models(model1_path: str, model2_path: str, verbose: bool = True):
+  """Loads two models (`model1_path` plays first as player +1, `model2_path`
+  plays second as player -1) and plays a game of Connect4 between them."""
+  m1 = load_model(model1_path)
+  m2 = load_model(model2_path)
+  models = {1: (model1_path, m1), -1: (model2_path, m2)}
+  game = Connect4()
+  while moves := game.valid_moves():
+    name, model = models[game.turn]
+    t = []
+    for move in moves:
+      game.make_move(move)
+      if game.turn == -1:
+        t.append(game.board.copy())
+      else:
+        t.append((-game.board).copy())
+      game.unwind_move()
+    results = evaluate_boards(model, game, t)
+    move = moves[int(np.argmax(results))]
+    if verbose:
+      scores_str = ", ".join(f"{m}:{r:+.3f}" for r, m in zip(results, moves))
+      print(f"Player {game.turn:+d} ({name}) -> col {move}  [{scores_str}]")
+    game.make_move(move)
+    if winner := game.check_win():
+      if verbose:
+        print(game)
+        print(f"Winner: Player {winner:+d} ({models[winner][0]}) in {len(game.moves)} moves")
+      return game, winner
+  if verbose:
+    print(game)
+    print(f"Draw in {len(game.moves)} moves")
+  return game, 0
+
+def run(model_path: str = CONNECT4_MODEL_PATH):
+  model = load_model(model_path)
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
-  state_dict = safe_load(CONNECT4_MODEL_PATH)
-  load_state_dict(model, state_dict)
   if sys.stdin.isatty():
     game = Connect4()
     game = simulate_game(Connect4, evaluator=lambda game, boards: evaluate_boards(model, game, boards), ask_for_input=True)
@@ -227,11 +278,20 @@ def run():
 
 
 def main():
+  if len(sys.argv) >= 3 and sys.argv[1] != "train":
+    play_models(sys.argv[1], sys.argv[2])
+    return
   if not os.path.exists(CONNECT4_MODEL_PATH):
     train()
   if len(sys.argv) > 1 and sys.argv[1] == "train":
+    out_path = sys.argv[2] if len(sys.argv) > 2 else CONNECT4_MODEL_PATH
     train()
-  run()
+    if out_path != CONNECT4_MODEL_PATH:
+      import shutil
+      shutil.copyfile(CONNECT4_MODEL_PATH, out_path)
+    return
+  model_arg = sys.argv[1] if len(sys.argv) == 2 else CONNECT4_MODEL_PATH
+  run(model_arg)
 
 if __name__ == "__main__":
   main()
