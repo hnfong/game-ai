@@ -18,6 +18,7 @@ class Connect4(Game):
     self.board = np.zeros((self.HEIGHT, self.WIDTH))
     self.turn = 1
     self.moves = []
+    self.tactical_samples = []
 
   def valid_moves(self):
     return [i for i in range(self.WIDTH) if self.board[0][i] == 0]
@@ -148,6 +149,87 @@ def _update_proven(node: _MCTSNode):
     cur = cur.parent
 
 
+def _dfs_tactical_solve(game, depth: int = 2) -> int | None:
+  """Bounded minimax DFS from `game`'s current state (for `game.turn`) using
+  only the generic `Game` interface (`valid_moves`, `make_move`, `unwind_move`,
+  `check_win`).
+  Returns `+1` if `game.turn` has a forced win within `depth` plies, `-1` if
+  all moves lose within `depth` plies, or `None` if non-terminal/unproven."""
+  moves = game.valid_moves()
+  if not moves:
+    return 0
+  mover = game.turn
+  for m in moves:
+    game.make_move(m)
+    w = game.check_win()
+    game.unwind_move()
+    if w == mover:
+      return 1
+  if depth <= 1:
+    return None
+  all_lose = True
+  for m in moves:
+    game.make_move(m)
+    opp_res = _dfs_tactical_solve(game, depth - 1)
+    game.unwind_move()
+    if opp_res == -1:
+      return 1
+    if opp_res != 1:
+      all_lose = False
+  return -1 if all_lose else None
+
+
+def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float = 0.45):
+  """Expands all children of `node` in one batched neural-net evaluation, and
+  whenever a child is close to terminal (immediate opponent win check or
+  `|eval| >= dfs_threshold`), switches to a shallow full-width DFS check to
+  prove exact win/loss (`+1` / `-1`)."""
+  batch_boards = []
+  eval_children = []
+  for m in list(node.untried_moves):
+    node.untried_moves.remove(m)
+    mover = game.turn
+    game.make_move(m)
+    w = game.check_win()
+    sub_moves = [] if w else game.valid_moves()
+    is_term = bool(w) or not sub_moves
+    ch = _MCTSNode(node, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
+    node.children[m] = ch
+    if not is_term:
+      opp_wins = _dfs_tactical_solve(game, depth=1)
+      if opp_wins == 1:
+        ch.proven = -1
+        ch.visits += 1
+        ch.value_sum -= 1.0
+      else:
+        norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+        batch_boards.append((norm_b, m))
+        eval_children.append(ch)
+    else:
+      v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
+      ch.visits += 1
+      ch.value_sum += v
+    game.unwind_move()
+
+  if batch_boards:
+    vals = evaluator(game, [b for b, _ in batch_boards])
+    for ch, (norm_b, m), val in zip(eval_children, batch_boards, vals):
+      v = float(np.clip(val, -1.0, 1.0))
+      if abs(v) >= dfs_threshold:
+        game.make_move(m)
+        dfs_res = _dfs_tactical_solve(game, depth=2)
+        game.unwind_move()
+        if dfs_res == 1:
+          ch.proven = -1
+          v = -1.0
+        elif dfs_res == -1:
+          ch.proven = 1
+          v = 1.0
+      ch.visits += 1
+      ch.value_sum += v
+  _update_proven(node)
+
+
 def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: float = 1.4):
   """Runs `n_simulations` MCTS simulations from `game`'s current state using
    only the generic `Game` interface (`valid_moves`, `make_move`, `unwind_move`,
@@ -163,37 +245,17 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
 
   # Ensure all root children are evaluated at least once first, in a single batch if evaluator is given
   if evaluator is not None and n_simulations >= len(root_moves):
-    batch_boards = []
-    child_Order = []
-    for m in list(root.untried_moves):
-      root.untried_moves.remove(m)
-      mover = game.turn
-      game.make_move(m)
-      w = game.check_win()
-      sub_moves = [] if w else game.valid_moves()
-      is_term = bool(w) or not sub_moves
-      child = _MCTSNode(root, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
-      root.children[m] = child
-      if not is_term:
-        norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-        batch_boards.append(norm_b)
-        child_Order.append(child)
-      else:
-        v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
-        child.visits += 1
-        child.value_sum += v
-        root.visits += 1
-        root.value_sum -= v
-      game.unwind_move()
-    if batch_boards:
-      vals = evaluator(game, batch_boards)
-      for child, val in zip(child_Order, vals):
-        v = float(np.clip(val, -1.0, 1.0))
-        child.visits += 1
-        child.value_sum += v
-        root.visits += 1
-        root.value_sum -= v
-    _update_proven(root)
+    _expand_node_with_dfs(game, root, evaluator)
+    for ch in root.children.values():
+      root.visits += 1
+      root.value_sum -= ch.mean_value()
+    if hasattr(game, "tactical_samples"):
+      for m, ch in root.children.items():
+        if ch.proven in (1, -1):
+          game.make_move(m)
+          norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+          game.tactical_samples.append((norm_b, float(ch.proven)))
+          game.unwind_move()
     remaining_sims = max(0, n_simulations - len(root_moves))
   else:
     remaining_sims = n_simulations
@@ -211,36 +273,10 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
       game.make_move(node.move)
       depth += 1
 
-    # 2. Expansion (expand all children at once when evaluator is available for batched GPU eval!)
+    # 2. Expansion (with DFS tactical verification near terminal states)
     if not node.is_terminal and node.untried_moves:
       if evaluator is not None:
-        batch_boards = []
-        eval_children = []
-        for m in list(node.untried_moves):
-          node.untried_moves.remove(m)
-          mover = game.turn
-          game.make_move(m)
-          w = game.check_win()
-          sub_moves = [] if w else game.valid_moves()
-          is_term = bool(w) or not sub_moves
-          ch = _MCTSNode(node, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
-          node.children[m] = ch
-          if not is_term:
-            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-            batch_boards.append(norm_b)
-            eval_children.append(ch)
-          else:
-            v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
-            ch.visits += 1
-            ch.value_sum += v
-          game.unwind_move()
-        if batch_boards:
-          vals = evaluator(game, batch_boards)
-          for ch, val in zip(eval_children, vals):
-            v = float(np.clip(val, -1.0, 1.0))
-            ch.visits += 1
-            ch.value_sum += v
-        _update_proven(node)
+        _expand_node_with_dfs(game, node, evaluator)
         best_ch = max(node.children.values(), key=lambda ch: ch.mean_value())
         v = -best_ch.mean_value()  # value for `node.player_just_moved`
       else:
@@ -301,10 +337,13 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           game.make_move(move)
           if game.check_win():
             win = move
+            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+            game.tactical_samples.append((norm_b, 1.0))
             game.unwind_move()
-            # print(f"Winning move: {move}")
-            # print(game)
             break
+          elif _dfs_tactical_solve(game, depth=1) == 1:
+            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
+            game.tactical_samples.append((norm_b, -1.0))
           game.unwind_move()
         move = np.random.choice(moves) if win is None else win
     else:

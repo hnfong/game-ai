@@ -104,6 +104,9 @@ def train():
             for _ in range(4):
               X_train.append(board); Y_train.append(y_value)
               X_train.append(board[:, ::-1]); Y_train.append(y_value)
+      for t_board, t_y in getattr(game, "tactical_samples", ()):
+        X_train.append(t_board); Y_train.append(t_y)
+        X_train.append(t_board[:, ::-1]); Y_train.append(t_y)
     idx = np.random.randint(0, len(X_train), size=256)
     X_batch = np.array([X_train[j] for j in idx], dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
     Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32)
