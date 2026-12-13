@@ -94,19 +94,16 @@ def train():
         winner, total_moves, move_idx, move, board = x
         # if total_moves - move_idx <= 2:
         if move_idx > 0:
-          X_train.append(board)
           y_value = winner*(move_idx/total_moves)
-          Y_train.append(y_value)
-          # print(total_moves, move_idx, y_value)
-          X_train.append(board[:, ::-1])
-          Y_train.append(y_value)
-          if total_moves - move_idx <= 1:
-            for _ in range(4):
-              X_train.append(board); Y_train.append(y_value)
-              X_train.append(board[:, ::-1]); Y_train.append(y_value)
+          repeat = 5 if total_moves - move_idx <= 1 else 1
+          for _ in range(repeat):
+            for sym_b in game.symmetries(board):
+              X_train.append(sym_b)
+              Y_train.append(y_value)
       for t_board, t_y in getattr(game, "tactical_samples", ()):
-        X_train.append(t_board); Y_train.append(t_y)
-        X_train.append(t_board[:, ::-1]); Y_train.append(t_y)
+        for sym_b in game.symmetries(t_board):
+          X_train.append(sym_b)
+          Y_train.append(t_y)
     idx = np.random.randint(0, len(X_train), size=256)
     X_batch = np.array([X_train[j] for j in idx], dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
     Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32)
@@ -166,10 +163,7 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
         t = []
         for move in moves:
           game.make_move(move)
-          if game.turn == -1:
-            t.append(game.board.copy())
-          else:
-            t.append((-game.board).copy())
+          t.append(game.normalized_board())
           game.unwind_move()
         results = evaluate_boards(model, game, t)
       if n_games > 1 and len(game.moves) < 6 and rng.random() < eps:

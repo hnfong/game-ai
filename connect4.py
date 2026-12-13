@@ -2,11 +2,71 @@ import math
 import numpy as np
 
 class Game:
-  pass
-
-class Connect4(Game):
   PLAYERS = [-1, 1]
 
+  def __init__(self):
+    self.board = None
+    self.turn = 1
+    self.moves = []
+    self.tactical_samples = []
+
+  def valid_moves(self):
+    raise NotImplementedError
+
+  def make_move(self, move):
+    raise NotImplementedError
+
+  def unwind_move(self):
+    raise NotImplementedError
+
+  def check_win(self) -> int:
+    raise NotImplementedError
+
+  def normalized_board(self):
+    """Returns a copy of `self.board` normalized so that the player who just
+    moved (`-self.turn`) is `+1` and the player to move next (`self.turn`) is `-1`."""
+    return self.board.copy() if self.turn == -1 else (-self.board).copy()
+
+  def symmetries(self, board):
+    """Returns symmetry-equivalent board states with the same value label.
+    Subclasses may override (defaults to `[board]`)."""
+    return [board]
+
+  def unwind(self):
+    winner = self.check_win()
+    total_moves = len(self.moves)
+    result = []
+    while self.moves:
+      result.append((winner, total_moves, len(self.moves), self.moves[-1], self.board.copy()))
+      self.unwind_move()
+    return result
+
+  def unwind_normalized(self):
+    """Returns a 'normalized' version of the game, where the player to move is
+    always player -1.
+
+    The idea is that we want to make it convenient to have player 1 evaluate
+    the board position after player 1 has made a move.
+
+    The normalization is done by flipping the board (multiplying by -1) if the
+    first player to move is player 1.
+    """
+    result = []
+    for winner, total_moves, move_idx, move, board in self.unwind():
+      if move_idx % 2 == 1:
+        result.append((winner, total_moves, move_idx, move, board))
+      else:
+        result.append((-winner, total_moves, move_idx, move, -board))
+    return result
+
+  def show(self):
+    print(self.board)
+
+  def __str__(self):
+    return str(self.board)
+
+
+class Connect4(Game):
   WIDTH = 7
   HEIGHT = 6
   STREAK = 4
@@ -15,10 +75,8 @@ class Connect4(Game):
   DIRS4 = (0, 1), (1, 0), (1, 1), (1, -1)
 
   def __init__(self):
+    super().__init__()
     self.board = np.zeros((self.HEIGHT, self.WIDTH))
-    self.turn = 1
-    self.moves = []
-    self.tactical_samples = []
 
   def valid_moves(self):
     return [i for i in range(self.WIDTH) if self.board[0][i] == 0]
@@ -69,41 +127,8 @@ class Connect4(Game):
     self.turn = -self.turn
     return self.moves.pop()
 
-  def unwind(self):
-    winner = self.check_win()
-    total_moves = len(self.moves)
-    result = []
-    while self.moves:
-      # Copy the board because we are going to modify it
-      result.append((winner, total_moves, len(self.moves), self.moves[-1], self.board.copy()))
-      move = self.unwind_move()
-    return result
-
-  def unwind_normalized(self):
-    """Returns a 'normalized' version of the game, where the player to move is
-    always player -1.
-
-    The idea is that we want to make it convenient to have player 1 evaluate
-    the board position after player 1 has made a move.
-
-    The normalization is done by flipping the board (multiplying by -1) if the
-    first player to move is player 1.
-    """
-
-    result = []
-    for winner, total_moves, move_idx, move, board in self.unwind():
-      if move_idx % 2 == 1:
-        result.append((winner, total_moves, move_idx, move, board))
-      else:
-        result.append((-winner, total_moves, move_idx, move, -board))
-
-    return result
-
-  def show(self):
-    print(self.board)
-
-  def __str__(self):
-    return str(self.board)
+  def symmetries(self, board):
+    return [board, board[:, ::-1]]
 
 
 class _MCTSNode:
@@ -202,8 +227,7 @@ def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float
         ch.visits += 1
         ch.value_sum -= 1.0
       else:
-        norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-        batch_boards.append((norm_b, m))
+        batch_boards.append((game.normalized_board(), m))
         eval_children.append(ch)
     else:
       v = 1.0 if w == mover else (-1.0 if w == -mover else 0.0)
@@ -253,8 +277,7 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
       for m, ch in root.children.items():
         if ch.proven in (1, -1):
           game.make_move(m)
-          norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-          game.tactical_samples.append((norm_b, float(ch.proven)))
+          game.tactical_samples.append((game.normalized_board(), float(ch.proven)))
           game.unwind_move()
     remaining_sims = max(0, n_simulations - len(root_moves))
   else:
@@ -337,13 +360,11 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           game.make_move(move)
           if game.check_win():
             win = move
-            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-            game.tactical_samples.append((norm_b, 1.0))
+            game.tactical_samples.append((game.normalized_board(), 1.0))
             game.unwind_move()
             break
           elif _dfs_tactical_solve(game, depth=1) == 1:
-            norm_b = game.board.copy() if game.turn == -1 else (-game.board).copy()
-            game.tactical_samples.append((norm_b, -1.0))
+            game.tactical_samples.append((game.normalized_board(), -1.0))
           game.unwind_move()
         move = np.random.choice(moves) if win is None else win
     else:
@@ -354,10 +375,7 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         t = []
         for move in moves:
           game.make_move(move)
-          if game.turn == -1:
-            t.append(game.board.copy())
-          else:
-            t.append((-game.board).copy())
+          t.append(game.normalized_board())
           game.unwind_move()
         results = evaluator(game, t)
       if ask_for_input and game.turn == 1:
