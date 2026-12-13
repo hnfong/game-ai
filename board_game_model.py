@@ -86,11 +86,11 @@ def _dfs_tactical_solve(game, depth: int = 2) -> int | None:
   return -1 if all_lose else None
 
 
-def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float = 0.45):
+def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float = 0.65):
   """Expands all children of `node` in one batched neural-net evaluation, and
   whenever a child is close to terminal (immediate opponent win check or
-  `|eval| >= dfs_threshold`), switches to a shallow full-width DFS check to
-  prove exact win/loss (`+1` / `-1`)."""
+  `end_closeness >= dfs_threshold`), switches to a shallow full-width DFS check
+  to prove exact win/loss (`+1` / `-1`)."""
   batch_boards = []
   eval_children = []
   for m in list(node.untried_moves):
@@ -118,10 +118,15 @@ def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float
     game.unwind_move()
 
   if batch_boards:
-    vals = evaluator(game, [b for b, _ in batch_boards])
-    for ch, (norm_b, m), val in zip(eval_children, batch_boards, vals):
+    boards_only = [b for b, _ in batch_boards]
+    if hasattr(evaluator, "eval_with_end"):
+      vals, ends = evaluator.eval_with_end(game, boards_only)
+    else:
+      vals = evaluator(game, boards_only)
+      ends = np.abs(vals)
+    for ch, (norm_b, m), val, end_c in zip(eval_children, batch_boards, vals, ends):
       v = float(np.clip(val, -1.0, 1.0))
-      if abs(v) >= dfs_threshold:
+      if float(end_c) >= dfs_threshold or abs(v) >= 0.45:
         game.make_move(m)
         dfs_res = _dfs_tactical_solve(game, depth=2)
         game.unwind_move()
@@ -290,7 +295,8 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
   return game
 
 class Connect4Model:
-  def __init__(self, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True):
+  def __init__(self, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True, out_dim=2):
+    self.out_dim = out_dim
     self.layers: List[Callable[[Tensor], Tensor]] = [
       nn.Conv2d(1, c1, 2), Tensor.relu,
       nn.Conv2d(c1, c2, 2), Tensor.relu,
@@ -300,7 +306,7 @@ class Connect4Model:
       lambda x: x.flatten(1),
       nn.Linear(c3 * (1 * 2 if pool else 3 * 4), h),
       *([Tensor.relu] if h_relu else []),
-      nn.Linear(h, 1),
+      nn.Linear(h, out_dim),
       ]
 
   def __call__(self, x:Tensor) -> Tensor: return x.sequential(self.layers)
@@ -322,31 +328,55 @@ def load_model(path: str) -> Connect4Model:
   lin1_key = "layers.9.weight" if pool else "layers.8.weight"
   h = state_dict[lin1_key].shape[0]
   h_relu = "layers.10.weight" in state_dict and not pool
-  model = Connect4Model(c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu)
+  last_key = "layers.10.weight" if ("layers.10.weight" in state_dict) else "layers.9.weight"
+  out_dim = state_dict[last_key].shape[0]
+  model = Connect4Model(c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu, out_dim=out_dim)
   load_state_dict(model, state_dict)
   return model
 
-def evaluate_boards(model, game, boards):
+def _raw_evaluate_boards(model, game, boards):
   if not hasattr(model, "_jit_eval"):
     model._jit_eval = TinyJit(lambda x: model(x))
   n = len(boards)
   if n <= 7:
     padded = np.zeros((7, 1, game.HEIGHT, game.WIDTH), dtype=np.float32)
     padded[:n, 0] = boards
-    return np.array(model._jit_eval(Tensor(padded)).data()).reshape(-1)[:n]
-  t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
-  return np.array(model(t).data()).reshape(-1)
+    out = np.array(model._jit_eval(Tensor(padded)).data()).reshape(7, -1)[:n]
+  else:
+    t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
+    out = np.array(model(t).data()).reshape(n, -1)
+  return out
+
+def evaluate_boards(model, game, boards):
+  out = _raw_evaluate_boards(model, game, boards)
+  return out[:, 0].reshape(-1)
+
+def make_evaluator(model):
+  """Returns an evaluator callable `ev(game, boards) -> values` that also
+  exposes `ev.eval_with_end(game, boards) -> (values, end_closeness)` using
+  the model's 2nd output logit when `out_dim >= 2`."""
+  def ev(game, boards):
+    return evaluate_boards(model, game, boards)
+  def eval_with_end(game, boards):
+    out = _raw_evaluate_boards(model, game, boards)
+    vals = out[:, 0].reshape(-1)
+    ends = out[:, 1].reshape(-1) if out.shape[1] >= 2 else np.abs(vals)
+    return vals, ends
+  ev.eval_with_end = eval_with_end
+  return ev
 
 def train():
-  model = Connect4Model()
+  model = Connect4Model(out_dim=2)
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=0.001)
+  ev = make_evaluator(model)
 
   @TinyJit
   def _jit_step(X_t: Tensor, Y_t: Tensor) -> Tensor:
     with Context(TRAINING=1):
       opt.zero_grad()
-      loss = (model(X_t) - Y_t.reshape(-1, 1)).square().mean().backward()
+      diff = model(X_t) - Y_t
+      loss = (diff[:, 0].square().mean() + 0.25 * diff[:, 1].square().mean()).backward()
       opt.step()
       return loss
 
@@ -360,7 +390,7 @@ def train():
       if np.random.rand() < 0.5:
         game = simulate_game(
           Connect4,
-          evaluator=lambda game, boards: evaluate_boards(model, game, boards),
+          evaluator=ev,
           mcts_simulations=train_mcts_sims,
           temperature=train_temp,
         )
@@ -371,19 +401,21 @@ def train():
         winner, total_moves, move_idx, move, board = x
         # if total_moves - move_idx <= 2:
         if move_idx > 0:
-          y_value = winner*(move_idx/total_moves)
+          closeness = move_idx / total_moves
+          y_value = winner * closeness
+          target = (y_value, closeness)
           repeat = 5 if total_moves - move_idx <= 1 else 1
           for _ in range(repeat):
             for sym_b in game.symmetries(board):
               X_train.append(sym_b)
-              Y_train.append(y_value)
+              Y_train.append(target)
       for t_board, t_y in getattr(game, "tactical_samples", ()):
         for sym_b in game.symmetries(t_board):
           X_train.append(sym_b)
-          Y_train.append(t_y)
+          Y_train.append((t_y, 1.0))
     idx = np.random.randint(0, len(X_train), size=256)
     X_batch = np.array([X_train[j] for j in idx], dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
-    Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32)
+    Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32).reshape(-1, 2)
     return _jit_step(Tensor(X_batch), Tensor(Y_batch))
 
   train_steps = int(os.environ.get("C4_TRAIN_STEPS", "2000"))
@@ -433,7 +465,7 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
       if sims > 0:
         results = mcts_evaluate_moves(
           game,
-          evaluator=lambda g, b, _m=model: evaluate_boards(_m, g, b),
+          evaluator=make_evaluator(model),
           n_simulations=sims,
         )
       else:
@@ -496,7 +528,7 @@ def run(model_path: str = CONNECT4_MODEL_PATH):
     game = Connect4()
     game = simulate_game(
       Connect4,
-      evaluator=lambda game, boards: evaluate_boards(model, game, boards),
+      evaluator=make_evaluator(model),
       ask_for_input=True,
       mcts_simulations=mcts_sims,
     )
