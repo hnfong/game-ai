@@ -105,6 +105,7 @@ class Big2(Game):
   PLAY_MCTS_SIMS = 0    # 1-ply greedy
   TRAIN_TEMPERATURE = 0.20
   TEMP_DECAY_MOVE = 16
+  ENDGAME_REWIND_DEPTH = 1
 
   def __init__(self, seed=None):
     super().__init__()

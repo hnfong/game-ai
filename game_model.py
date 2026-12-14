@@ -288,13 +288,176 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
   ]
 
 
-def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0, temperature: float = 0.0):
+def _select_playout_move(game, moves, evaluator=None, mcts_simulations: int = 0, temperature: float = 0.0, record_tactical: bool = True):
+  """Selects one move from `moves` on `game` using the active playout strategy
+  (non-model random/tactical playout if `evaluator is None and mcts_simulations <= 0`,
+  else MCTS or 1-ply greedy with optional softmax `temperature`)."""
+  if evaluator is None and mcts_simulations <= 0:
+    if len(game.PLAYERS) > 2:
+      non_pass = [m for m in moves if m]
+      if non_pass:
+        weights = np.array([len(m[0]) ** 1.5 for m in non_pass], dtype=np.float64)
+        weights /= weights.sum()
+        move = non_pass[int(np.random.choice(len(non_pass), p=weights))]
+      else:
+        move = moves[0]
+      cur_p = game.turn
+      for m in moves:
+        if m and len(m[0]) == len(game.hands[cur_p]):
+          move = m
+          if record_tactical:
+            game.make_move(m)
+            win_sc = game.final_scores()[cur_p]
+            game.tactical_samples.append((game.observe(player=cur_p), win_sc))
+            game.unwind_move()
+          break
+      return move
+    else:
+      win = None
+      safe_moves = []
+      for move in moves:
+        game.make_move(move)
+        if game.check_win():
+          if win is None:
+            win = move
+          if record_tactical:
+            game.tactical_samples.append((game.normalized_board(), 1.0))
+        elif _dfs_tactical_solve(game, depth=1) == 1:
+          if record_tactical:
+            game.tactical_samples.append((game.normalized_board(), -1.0))
+        else:
+          safe_moves.append(move)
+        game.unwind_move()
+      if win is not None:
+        return win
+      if safe_moves and np.random.rand() < 0.7:
+        return np.random.choice(safe_moves)
+      return np.random.choice(moves)
+  else:
+    if mcts_simulations > 0:
+      results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
+    else:
+      t = []
+      for move in moves:
+        game.make_move(move)
+        t.append(game.normalized_board())
+        game.unwind_move()
+      results = evaluator(game, t)
+    if temperature > 0:
+      decay_move = getattr(game, "TEMP_DECAY_MOVE", 8)
+      eff_temp = temperature if len(game.moves) < decay_move else temperature * 0.35
+      logits = np.array(results, dtype=np.float64) / eff_temp
+      logits -= np.max(logits)
+      probs = np.exp(logits)
+      probs /= probs.sum()
+      return moves[int(np.random.choice(len(moves), p=probs))]
+    return moves[int(np.argmax(results))]
+
+
+def _record_current_endgame_branch(game, branch_depth: int, out_samples: list):
+  """Records `(obs_from_mover_pov, y_value, closeness)` for the `branch_depth`
+  moves along a finished endgame branch (unwinding and then re-applying them so
+  caller's stack position is preserved)."""
+  total_moves = len(game.moves)
+  if hasattr(game, "final_scores"):
+    scores = game.final_scores()
+    replayed = []
+    for _ in range(branch_depth):
+      move_idx = len(game.moves)
+      mover = (game.turn - 1) % len(game.PLAYERS)
+      obs = game.observe(player=mover)
+      mv = game.unwind_move()
+      replayed.append(mv)
+      closeness = move_idx / total_moves
+      out_samples.append((obs, scores[mover] * closeness, closeness))
+    for mv in reversed(replayed):
+      game.make_move(mv)
+  else:
+    winner = game.check_win()
+    replayed = []
+    for _ in range(branch_depth):
+      move_idx = len(game.moves)
+      obs = game.normalized_board()
+      mv = game.unwind_move()
+      replayed.append(mv)
+      norm_w = winner if move_idx % 2 == 1 else -winner
+      closeness = move_idx / total_moves
+      out_samples.append((obs, norm_w * closeness, closeness))
+    for mv in reversed(replayed):
+      game.make_move(mv)
+
+
+def _explore_endgame_branches(game, k_remaining: int, branch_depth: int, evaluator, mcts_simulations: int, temperature: float, out_samples: list):
+  """Exhaustively branches over all legal moves for `k_remaining` plies from
+  the rewound pre-terminal state `S_{T-1-K}`.
+
+  Why do we need Endgame Rewind & K-Ply Branching?
+  In normal trajectory training (`unwind_normalized()`), the replay buffer only
+  ever sees the SINGLE move that was actually played at each turn.
+  Consider the classic Big 2 endgame scenario we observed in the UI:
+  - The next player (`Next`) is down to 1 card (say `2D`), and the current
+    player (`Me`) holds both a low single (`6S`) and a high single (`2C`) or a
+    Pair (`8D 8H`).
+  - Throughout 95% of the game (midgame), playing low garbage (`6S`) and keeping
+    high cards (`2C`) in `My Hand (ch 0)` is the right strategy, so the neural
+    network strongly learns: "keeping high cards in `ch 0` = good".
+  - When `Me` plays `6S` at turn `T-1` and `Next` immediately wins at turn `T`,
+    a single linear unwind only records that `(played 6S -> lost with -0.20)`.
+    It NEVER shows the network what would have happened on that exact same board
+    if `Me` had played `2C` or `8D 8H` instead (where `Next` is forced to pass,
+    the game continues, and `Me` sheds several more cards for `+0.05`!).
+  - Without seeing those counterfactual siblings side-by-side from the same
+    board, the network cannot easily learn the endgame exception ("when `Next`
+    has 1 card left, sacrifice your high card / play a multi-card combo to stop
+    them from going out").
+
+  How it works (100% game-agnostic, using only the `Game` interface):
+  1. Once a game ends at move `T`, `simulate_game` rewinds `K + 1` moves (undoing
+     the winning move at `T` plus `K` prior moves) back to `S_{T-1-K}`.
+  2. From `S_{T-1-K}`, `_explore_endgame_branches` tries EVERY legal move for
+     `K` plies (`k_remaining = K -> 0`).
+  3. If a branch ends the game at depth <= K, its outcome is recorded immediately.
+  4. If a branch reaches depth K (`k_remaining == 0`) and the game is still not
+     over, we STOP branching and simply roll out ONE single game to completion
+     from that state using the exact same playout strategy (`_select_playout_move`),
+     without triggering another K-ply rewind."""
+  if game.is_over():
+    _record_current_endgame_branch(game, branch_depth, out_samples)
+    return
+  if k_remaining <= 0:
+    # Stop branching: play out this single branch to game end using the same strategy
+    rollout_len = 0
+    while r_moves := game.valid_moves():
+      mv = _select_playout_move(
+        game, r_moves, evaluator=evaluator, mcts_simulations=mcts_simulations,
+        temperature=temperature, record_tactical=False
+      )
+      game.make_move(mv)
+      rollout_len += 1
+      if game.is_over():
+        break
+    _record_current_endgame_branch(game, branch_depth + rollout_len, out_samples)
+    for _ in range(rollout_len):
+      game.unwind_move()
+    return
+
+  for m in game.valid_moves():
+    game.make_move(m)
+    _explore_endgame_branches(
+      game, k_remaining - 1, branch_depth + 1,
+      evaluator, mcts_simulations, temperature, out_samples
+    )
+    game.unwind_move()
+
+
+def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0, temperature: float = 0.0, endgame_rewind_depth: int = 0):
   game = games_cls()
+  game.endgame_samples = []
   human_player = 0 if len(game.PLAYERS) > 2 else 1
   while moves := game.valid_moves():
-    if evaluator is None and mcts_simulations <= 0:
-      if ask_for_input and game.turn == human_player:
-        print(game)
+    if ask_for_input and game.turn == human_player:
+      print(game)
+      if evaluator is None and mcts_simulations <= 0:
         if len(game.PLAYERS) > 2:
           for idx_m, m in enumerate(moves):
             print(f"  [{idx_m}] {format_move(m)}")
@@ -302,69 +465,15 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         else:
           move = int(input("Enter move: "))
       else:
-        if len(game.PLAYERS) > 2:
-          # Stratified random playout for multi-player card games: prefer
-          # non-pass moves when available and weight towards multi-card plays
-          # so 5-card hands and pairs aren't always broken into singles.
-          non_pass = [m for m in moves if m]
-          if non_pass:
-            weights = np.array([len(m[0]) ** 1.5 for m in non_pass], dtype=np.float64)
-            weights /= weights.sum()
-            move = non_pass[int(np.random.choice(len(non_pass), p=weights))]
-          else:
-            move = moves[0]
-          # Check 1-ply tactical outcomes across candidate moves:
-          # If any move immediately empties our hand (1-move win), take it and
-          # record its winning score in `tactical_samples`.
-          cur_p = game.turn
-          for m in moves:
-            if m and len(m[0]) == len(game.hands[cur_p]):
-              game.make_move(m)
-              move = m
-              win_sc = game.final_scores()[cur_p]
-              game.tactical_samples.append((game.observe(player=cur_p), win_sc))
-              game.unwind_move()
-              break
+        if mcts_simulations > 0:
+          results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
         else:
-          # Fast non-model playout (used for random baseline games during training):
-          # takes any immediate 1-move win if available, otherwise plays a random
-          # valid move. While iterating over candidate moves, we also record
-          # immediate winning boards (+1.0) and moves that leave the opponent a
-          # 1-move win (-1.0) into `tactical_samples` so the neural net can learn
-          # 1-ply tactics from all candidate branches, not just the 1 chosen move.
-          win = None
-          safe_moves = []
+          t = []
           for move in moves:
             game.make_move(move)
-            if game.check_win():
-              if win is None:
-                win = move
-              game.tactical_samples.append((game.normalized_board(), 1.0))
-            elif _dfs_tactical_solve(game, depth=1) == 1:
-              game.tactical_samples.append((game.normalized_board(), -1.0))
-            else:
-              safe_moves.append(move)
+            t.append(game.normalized_board())
             game.unwind_move()
-          if win is not None:
-            move = win
-          elif safe_moves and np.random.rand() < 0.7:
-            move = np.random.choice(safe_moves)
-          else:
-            move = np.random.choice(moves)
-    else:
-      if mcts_simulations > 0:
-        results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
-      else:
-        # 1-ply greedy evaluation: test each candidate move `move`, normalize the
-        # resulting board so the mover is +1 (or Seat 0), and query `evaluator` in one batch.
-        t = []
-        for move in moves:
-          game.make_move(move)
-          t.append(game.normalized_board())
-          game.unwind_move()
-        results = evaluator(game, t)
-      if ask_for_input and game.turn == human_player:
-        print(game)
+          results = evaluator(game, t)
         if evaluator is not None and len(game.PLAYERS) == 2:
           print(evaluator(game, [game.board]))
           print(evaluator(game, [-game.board]))
@@ -376,39 +485,56 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           for x in zip(results, moves):
             print(x)
           move = int(input("Enter move: "))
-      else:
-        # During training self-play (`temperature > 0`), sample moves via a
-        # softmax (Boltzmann) distribution over `results` instead of deterministic
-        # `argmax` or blind epsilon-random moves. Why?
-        # - Pure `argmax` is 100% deterministic, so repeated self-play games with
-        #   fixed weights would replay the exact same move sequence every time.
-        # - Blind epsilon-random moves can randomly blunder into a `-1.0` loss
-        #   late in a well-played game, corrupting the game outcome label for all
-        #   earlier moves in `unwind_normalized()`.
-        # - Softmax sampling explores alternative good moves in the opening while
-        #   giving near-zero probability to proven `-1.0` blunders.
-        if not ask_for_input and temperature > 0:
-          decay_move = getattr(game, "TEMP_DECAY_MOVE", 8)
-          eff_temp = temperature if len(game.moves) < decay_move else temperature * 0.35
-          logits = np.array(results, dtype=np.float64) / eff_temp
-          logits -= np.max(logits)
-          probs = np.exp(logits)
-          probs /= probs.sum()
-          move = moves[int(np.random.choice(len(moves), p=probs))]
+    else:
+      if ask_for_input:
+        if mcts_simulations > 0:
+          results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
         else:
-          move = moves[int(np.argmax(results))]
-
-        if ask_for_input:
-          if len(game.PLAYERS) > 2:
-            print(f"P{game.turn} AI plays: {format_move(move)} (score {np.max(results):+.4f})")
-          else:
-            for x in zip(results, moves):
-              print(x)
-            print(f"AI moves: {move}")
+          t = []
+          for move in moves:
+            game.make_move(move)
+            t.append(game.normalized_board())
+            game.unwind_move()
+          results = evaluator(game, t)
+        move = moves[int(np.argmax(results))]
+        if len(game.PLAYERS) > 2:
+          print(f"P{game.turn} AI plays: {format_move(move)} (score {np.max(results):+.4f})")
+        else:
+          for x in zip(results, moves):
+            print(x)
+          print(f"AI moves: {move}")
+      else:
+        move = _select_playout_move(
+          game, moves, evaluator=evaluator, mcts_simulations=mcts_simulations,
+          temperature=temperature, record_tactical=True
+        )
 
     game.make_move(move)
     if game.is_over():
-      return game
+      break
+
+  # Once the main game finishes (and only at the top-level `simulate_game`,
+  # never recursively inside `_explore_endgame_branches`), rewind `K + 1` plies
+  # (undoing the winning move plus `K` prior moves) and exhaustively branch `K`
+  # plies deep so the model sees all counterfactual choices at the critical
+  # pre-terminal turns!
+  if not ask_for_input and endgame_rewind_depth > 0 and game.is_over() and len(game.moves) > endgame_rewind_depth:
+    rewind_count = endgame_rewind_depth + 1
+    saved_tail = [game.unwind_move() for _ in range(rewind_count)]
+    _explore_endgame_branches(
+      game,
+      k_remaining=endgame_rewind_depth,
+      branch_depth=0,
+      evaluator=evaluator,
+      mcts_simulations=mcts_simulations,
+      temperature=temperature,
+      out_samples=game.endgame_samples,
+    )
+    # Restore the original main game's final moves so `game.unwind_normalized()`
+    # still unwinds the original completed game as usual
+    for mv in reversed(saved_tail):
+      game.make_move(mv)
+
   return game
 
 class BoardGameModel:
@@ -519,6 +645,7 @@ def train(game_cls=Connect4):
   buffer_cap = int(os.environ.get("C4_BUFFER_CAP", str(game_cls.TRAIN_BUFFER_CAP)))
   updates_per_step = int(os.environ.get("C4_UPDATES_PER_STEP", str(game_cls.TRAIN_UPDATES_PER_STEP)))
   prewarm_games = int(os.environ.get("C4_PREWARM_GAMES", str(game_cls.TRAIN_PREWARM_GAMES)))
+  rewind_depth = int(os.environ.get("C4_ENDGAME_REWIND", str(getattr(game_cls, "ENDGAME_REWIND_DEPTH", 1))))
 
   # Rolling Replay Buffer (`X_buf`, `Y_buf`):
   # Why use a replay buffer instead of training only on the games just played in
@@ -570,6 +697,10 @@ def train(game_cls=Connect4):
       for sym_b in game.symmetries(t_board):
         xs.append(sym_b)
         ys.append((t_y, 1.0))
+    for e_board, e_y, e_close in getattr(game, "endgame_samples", ()):
+      for sym_b in game.symmetries(e_board):
+        xs.append(sym_b)
+        ys.append((e_y, e_close))
     if not xs:
       return
     x_arr = np.array(xs, dtype=np.float32).reshape(-1, in_ch, game_cls.HEIGHT, game_cls.WIDTH)
@@ -593,7 +724,7 @@ def train(game_cls=Connect4):
   # first 1-2 games (at step 0 the model weights are random anyway, so fast
   # non-model playouts give broad initial coverage in ~1-2 seconds).
   for _ in range(prewarm_games):
-    _append_game(simulate_game(game_cls))
+    _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
 
   def train_step() -> Tensor:
     # Mix online MCTS self-play (which explores realistic strategic lines as the
@@ -604,9 +735,10 @@ def train(game_cls=Connect4):
       evaluator=ev,
       mcts_simulations=train_mcts_sims,
       temperature=train_temp,
+      endgame_rewind_depth=rewind_depth,
     ))
     for _ in range(2):
-      _append_game(simulate_game(game_cls))
+      _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
 
     sz = buf_state[1]
     loss = None
