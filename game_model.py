@@ -443,6 +443,8 @@ def load_model(path: str, game_cls=Connect4):
   state_dict = safe_load(path)
   if hasattr(game_cls, "load_model_from_state_dict"):
     return game_cls.load_model_from_state_dict(state_dict)
+  # Backward-compatibility shim for `out_dim` (introduced in commit 42c65ff when
+  # adding the 2nd `end_closeness` output logit alongside `value`).
   out_dim = state_dict["layers.10.weight"].shape[0]
   in_ch = getattr(game_cls, "IN_CHANNELS", 1)
   model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=out_dim)

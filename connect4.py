@@ -129,6 +129,13 @@ class Connect4(Game):
 
   @classmethod
   def load_model_from_state_dict(cls, state_dict):
+    # Backward-compatibility shim for `out_dim`:
+    # Commit 42c65ff ("Add close-to-ending 2nd output logit to Connect4Model
+    # and train mcts_dfs_imp") changed the final linear layer (`layers.10`) from
+    # `out_dim=1` (`[value]`) to `out_dim=2` (`[value, end_closeness]`).
+    # Reading `out_dim` from `state_dict["layers.10.weight"].shape[0]` allows
+    # earlier 1-output models (`both_fixed`, `orig_orig_fixed`, `orig_mcts_trained`,
+    # `orig_mcts_dfs`) to load alongside newer 2-output models (`mcts_dfs_imp`).
     out_dim = state_dict["layers.10.weight"].shape[0]
     model = cls.make_model(out_dim=out_dim)
     load_state_dict(model, state_dict)
