@@ -314,36 +314,17 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           else:
             move = moves[0]
           # Check 1-ply tactical outcomes across candidate moves:
-          # 1. If any move immediately empties our hand (1-move win), take it
-          #    and record its winning score in `tactical_samples`.
-          # 2. If the next player (`(game.turn + 1) % 4`) is down to 1 or 2 cards,
-          #    check which candidate moves allow the next player to immediately
-          #    empty their hand on the very next turn (`tactical_samples` gets
-          #    our resulting losing score so the net learns not to feed low
-          #    singles/pairs into a 1-card/2-card opponent!).
+          # If any move immediately empties our hand (1-move win), take it and
+          # record its winning score in `tactical_samples`.
           cur_p = game.turn
-          next_p = (cur_p + 1) % len(game.PLAYERS)
-          next_cnt = len(game.hands[next_p])
           for m in moves:
-            game.make_move(m)
-            if game.is_over():
+            if m and len(m[0]) == len(game.hands[cur_p]):
+              game.make_move(m)
               move = m
               win_sc = game.final_scores()[cur_p]
               game.tactical_samples.append((game.observe(player=cur_p), win_sc))
               game.unwind_move()
               break
-            elif next_cnt <= 2:
-              obs_after_m = game.observe(player=cur_p)
-              opp_can_win = False
-              for om in game.valid_moves():
-                if om and len(om[0]) == next_cnt:
-                  game.make_move(om)
-                  lose_sc = game.final_scores()[cur_p]
-                  game.unwind_move()
-                  game.tactical_samples.append((obs_after_m, lose_sc))
-                  opp_can_win = True
-                  break
-            game.unwind_move()
         else:
           # Fast non-model playout (used for random baseline games during training):
           # takes any immediate 1-move win if available, otherwise plays a random
