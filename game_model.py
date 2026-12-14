@@ -839,13 +839,15 @@ def train(game_cls=Connect4):
     return loss
 
   train_steps = int(os.environ.get("C4_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
+  model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
     loss = train_step()
     print(loss.item())
     t.set_description(f"loss: {loss.item():6.2f}")
+    if (i + 1) % 500 == 0:
+      safe_save(get_state_dict(model), model_path)
 
-  model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   safe_save(get_state_dict(model), model_path)
 
 def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: float = 0.1, seed: int = 0, game_cls=Connect4):
