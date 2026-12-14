@@ -443,12 +443,9 @@ def load_model(path: str, game_cls=Connect4):
   state_dict = safe_load(path)
   if hasattr(game_cls, "load_model_from_state_dict"):
     return game_cls.load_model_from_state_dict(state_dict)
-  c1, in_channels = state_dict["layers.0.weight"].shape[:2]
-  c2 = state_dict["layers.2.weight"].shape[0]
-  c3 = state_dict["layers.4.weight"].shape[0]
-  h, flat_dim = state_dict["layers.8.weight"].shape
   out_dim = state_dict["layers.10.weight"].shape[0]
-  model = BoardGameModel(in_channels=in_channels, c1=c1, c2=c2, c3=c3, h=h, out_dim=out_dim, flat_dim=flat_dim)
+  in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=out_dim)
   load_state_dict(model, state_dict)
   return model
 
