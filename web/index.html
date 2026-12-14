@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Net Big2 — WebAssembly (Tinygrad Compiled)</title>
+  <title>Net Big2</title>
   <style>
     * { box-sizing: border-box; user-select: none; }
     body {
@@ -37,23 +37,23 @@
       grid-template-columns: 1fr 1fr 1fr;
       gap: 10px;
       padding: 12px 14px 4px 14px;
-      min-height: 175px;
+      min-height: 190px;
     }
     .ai-box {
-      background: rgba(0, 0, 0, 0.16);
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(0, 0, 0, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.18);
       border-radius: 6px;
       padding: 8px 10px;
       position: relative;
     }
     .ai-box.active-turn {
       border-color: #ffee44;
-      box-shadow: 0 0 8px rgba(255, 238, 68, 0.5);
+      box-shadow: 0 0 8px rgba(255, 238, 68, 0.45);
     }
     .ai-title {
       font-weight: bold;
       font-size: 14px;
-      margin-bottom: 4px;
+      margin-bottom: 3px;
     }
     .ai-box.active-turn .ai-title { color: #ffee44; }
     .ai-stats {
@@ -64,16 +64,28 @@
     .card-strip {
       display: flex;
       position: relative;
-      height: 62px;
-      margin-bottom: 6px;
+      height: 56px;
+      margin-bottom: 8px;
+    }
+    .ai-delta {
+      font-size: 12px;
+      font-weight: bold;
+      color: #ffffaa;
+      min-height: 16px;
+      margin-bottom: 2px;
     }
     .ai-action {
-      min-height: 62px;
+      min-height: 66px;
       display: flex;
       align-items: center;
-      gap: 4px;
+      padding: 4px 6px;
+      border-radius: 5px;
       font-weight: bold;
       color: #ffdddd;
+    }
+    .ai-action.to-beat {
+      background: rgba(255, 255, 140, 0.16);
+      outline: 1.5px solid rgba(255, 238, 85, 0.75);
     }
     .middle-row {
       display: grid;
@@ -81,37 +93,46 @@
       gap: 12px;
       padding: 8px 14px;
     }
-    .table-zone {
-      border: 2px dashed rgba(255, 255, 255, 0.35);
-      border-radius: 8px;
+    .my-play-zone {
       min-height: 155px;
       display: flex;
       flex-direction: column;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
-      padding: 10px;
+      padding: 10px 14px;
     }
-    .table-label {
+    .my-play-cards {
+      display: flex;
+      padding: 6px;
+      border-radius: 6px;
+      min-height: 98px;
+      align-items: center;
+    }
+    .my-play-cards.to-beat {
+      background: rgba(255, 255, 140, 0.16);
+      outline: 1.5px solid rgba(255, 238, 85, 0.75);
+    }
+    .my-play-cards .card {
+      margin-right: -16px;
+    }
+    .my-delta {
       font-size: 13px;
       font-weight: bold;
       color: #ffffaa;
-      margin-bottom: 8px;
-    }
-    .table-cards {
-      display: flex;
-      gap: 6px;
+      margin-top: 6px;
+      min-height: 18px;
     }
     .bottom-row {
       display: grid;
       grid-template-columns: 1fr 330px;
       gap: 12px;
-      padding: 6px 14px 14px 14px;
+      padding: 4px 14px 14px 14px;
       align-items: end;
     }
     .human-zone {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 4px;
     }
     .human-header {
       display: flex;
@@ -139,15 +160,19 @@
     }
     .card.red { color: #d60000; }
     .card.black { color: #111111; }
-    .card.highlight { background: #ffffc8; }
+    .card.to-beat-card {
+      background: #ffffdd;
+      box-shadow: 0 0 8px rgba(255, 238, 85, 0.65);
+    }
     .card.small {
-      width: 38px;
-      height: 58px;
+      width: 40px;
+      height: 62px;
       font-size: 11px;
+      margin-right: -14px;
     }
     .card-back {
       width: 28px;
-      height: 54px;
+      height: 52px;
       background: repeating-linear-gradient(45deg, #334488, #334488 3px, #4455aa 3px, #4455aa 6px);
       border: 1px solid #fff;
       border-radius: 4px;
@@ -231,20 +256,19 @@
 <body>
   <div id="app">
     <div class="topbar">
-      <div><strong>Net Big2</strong> — Powered by Tinygrad Compiled WebAssembly (<code>big2_ai.wasm</code>)</div>
+      <div><strong>Net Big2</strong></div>
       <div id="roundInfo">Current Round: 1</div>
     </div>
 
     <div class="ai-row" id="aiRow"></div>
 
     <div class="middle-row">
-      <div class="table-zone" id="tableZone"></div>
+      <div class="my-play-zone" id="myPlayZone"></div>
       <div class="controls-panel">
         <div class="btn-row">
-          <button id="btnHint">AI Hint</button>
-          <button id="btnReveal">Reveal AI</button>
+          <button id="btnHint" disabled>AI Hint</button>
           <button id="btnNextRound" disabled>Next Round</button>
-          <button id="btnClearLog">Clear Log</button>
+          <button id="btnClearLog">Empty log box</button>
         </div>
         <div id="logBox"></div>
       </div>
@@ -253,8 +277,8 @@
     <div class="bottom-row">
       <div class="human-zone">
         <div class="human-header">
-          <span id="turnPrompt">Loading Tinygrad WASM model...</span>
-          <span id="humanStats">W: 0 | $: 0</span>
+          <span id="turnPrompt">Loading AI...</span>
+          <span id="humanStats">W: 0 &nbsp;|&nbsp; $: 0</span>
         </div>
         <div class="human-hand" id="humanHand"></div>
       </div>
@@ -264,14 +288,14 @@
       </div>
     </div>
 
-    <div class="statusbar" id="statusBar">Initializing WebAssembly...</div>
+    <div class="statusbar" id="statusBar">Initializing game...</div>
   </div>
 
 <script>
 const RANKS = ["3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "2"];
 const SUITS = ["♦", "♣", "♥", "♠"];
 const FIVE_NAMES = {1: "Straight", 2: "Flush", 3: "FullHouse", 4: "FourOfAKind", 5: "StraightFlush"};
-const PLAYER_NAMES = ["You (P0)", "Computer A (P1)", "Computer B (P2)", "Computer C (P3)"];
+const PLAYER_NAMES = ["You", "Computer A", "Computer B", "Computer C"];
 const IN_CHANNELS = 215;
 const HIST_TURNS = 208;
 
@@ -362,7 +386,7 @@ function generateCombos(hand, targetType = null, minKey = null, mustInclude0 = f
       if (cs.length >= 3) {
         for (const trip of combinations(cs, 3)) {
           const key = [r, trip[2] & 3];
-          if (ok(trip, key)) moves.push({cards: trip, type: 3, key});
+          if (ok(trip, key)) moves.push({cards: trip, key, type: 3});
         }
       }
     }
@@ -425,14 +449,17 @@ function generateCombos(hand, targetType = null, minKey = null, mustInclude0 = f
 }
 
 class Big2Game {
-  constructor() {
+  constructor(starterSeat = null) {
     const deck = Array.from({length: 52}, (_, i) => i);
     for (let i = 51; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [deck[i], deck[j]] = [deck[j], deck[i]];
     }
     this.hands = [0, 1, 2, 3].map(i => deck.slice(i * 13, (i + 1) * 13).sort((a,b) => a - b));
-    this.turn = this.hands.findIndex(h => h.includes(0));
+    // Round 1 (`starterSeat === null`): player holding 3♦ starts and must include 3♦.
+    // Subsequent rounds: previous round's winner (`starterSeat`) starts with any valid combo!
+    this.mustInclude3D = (starterSeat === null);
+    this.turn = (starterSeat !== null) ? starterSeat : this.hands.findIndex(h => h.includes(0));
     this.lastPlay = null;
     this.lastPlayer = null;
     this.passesInRow = 0;
@@ -450,8 +477,8 @@ class Big2Game {
   validMoves() {
     if (this.checkWin() !== -1) return [];
     const hand = this.hands[this.turn];
-    const isOpening = (this.moves.length === 0);
-    if (!this.lastPlay) return generateCombos(hand, null, null, isOpening);
+    const require3D = (this.moves.length === 0 && this.mustInclude3D);
+    if (!this.lastPlay) return generateCombos(hand, null, null, require3D);
     const plays = generateCombos(hand, this.lastPlay.type, this.lastPlay.key, false);
     plays.push({cards: [], type: 0, key: []}); // PASS
     return plays;
@@ -509,22 +536,18 @@ class Big2Game {
 
   writeObservation(outBuf, player = (this.turn + 3) % 4) {
     outBuf.fill(0);
-    // ch 0: My remaining hand
     for (const c of this.hands[player]) {
       outBuf[(c & 3) * 13 + (c >> 2)] = 1.0;
     }
-    // ch 1: Unseen cards (1 - my_hand - played_mask)
     for (let i = 0; i < 52; i++) {
       const v = 1.0 - outBuf[i] - this.playedMask[i];
       outBuf[52 + i] = v > 0 ? v : 0;
     }
-    // ch 2: Current combination on the table to beat
     if (this.lastPlay) {
       for (const c of this.lastPlay.cards) {
         outBuf[104 + (c & 3) * 13 + (c >> 2)] = 1.0;
       }
     }
-    // ch 3..6: Broadcast hand counts + 1/2/<=5 alarms across all 13 columns
     for (let offset = 0; offset < 4; offset++) {
       const seat = (player + offset) % 4;
       const cnt = this.hands[seat].length;
@@ -537,7 +560,6 @@ class Big2Game {
         if (cnt > 0 && cnt <= 5) outBuf[base + 39 + col] = 1.0;
       }
     }
-    // ch 7..214: Turn-by-turn history in reverse chronological order
     const nHist = this.histPlanes.length;
     const maxK = Math.min(nHist, HIST_TURNS);
     for (let k = 0; k < maxK; k++) {
@@ -552,8 +574,9 @@ let wasmInputView = null;
 let game = null;
 let selectedCards = new Set();
 let lastActionPerSeat = [null, null, null, null];
-let revealAI = false;
+let roundDeltas = [null, null, null, null];
 let roundNum = 0;
+let lastWinnerSeat = null;
 let wins = [0, 0, 0, 0];
 let dollars = [0, 0, 0, 0];
 let aiTimer = null;
@@ -575,11 +598,11 @@ function logMsg(msg) {
   box.scrollTop = box.scrollHeight;
 }
 
-function makeCardEl(c, small = false, highlight = false) {
+function makeCardEl(c, small = false, isToBeat = false) {
   const el = document.createElement("div");
   const suit = c & 3;
   const isRed = (suit === 0 || suit === 2);
-  el.className = `card ${isRed ? "red" : "black"}${small ? " small" : ""}${highlight ? " highlight" : ""}`;
+  el.className = `card ${isRed ? "red" : "black"}${small ? " small" : ""}${isToBeat ? " to-beat-card" : ""}`;
   el.innerHTML = `<div class="corner">${RANKS[c >> 2]}<br>${SUITS[suit]}</div><div class="center-suit">${SUITS[suit]}</div>`;
   return el;
 }
@@ -587,8 +610,9 @@ function makeCardEl(c, small = false, highlight = false) {
 function render() {
   if (!game) return;
   const over = game.checkWin() !== -1;
+  const toBeatSeat = (!over && game.lastPlay !== null) ? game.lastPlayer : -1;
 
-  // 1. Render 3 AI seats
+  // 1. Render 3 AI seats across the top
   const aiRow = document.getElementById("aiRow");
   aiRow.innerHTML = "";
   for (let seat = 1; seat <= 3; seat++) {
@@ -596,55 +620,70 @@ function render() {
     box.className = `ai-box${(!over && game.turn === seat) ? " active-turn" : ""}`;
     box.innerHTML = `
       <div class="ai-title">${(!over && game.turn === seat) ? "▶ " : ""}${PLAYER_NAMES[seat]}</div>
-      <div class="ai-stats">W: ${wins[seat]} &nbsp;|&nbsp; $: ${dollars[seat]} &nbsp;|&nbsp; Cards: ${game.hands[seat].length}</div>
+      <div class="ai-stats">W: ${wins[seat]} &nbsp;|&nbsp; $: ${dollars[seat]}</div>
     `;
     const strip = document.createElement("div");
     strip.className = "card-strip";
     for (const c of game.hands[seat]) {
-      if (over || revealAI) {
-        const cardEl = makeCardEl(c, true, false);
-        cardEl.style.marginRight = "-16px";
-        strip.appendChild(cardEl);
-      } else {
-        const back = document.createElement("div");
-        back.className = "card-back";
-        strip.appendChild(back);
-      }
+      const back = document.createElement("div");
+      back.className = "card-back";
+      strip.appendChild(back);
     }
     box.appendChild(strip);
 
+    const deltaDiv = document.createElement("div");
+    deltaDiv.className = "ai-delta";
+    if (over && roundDeltas[seat] !== null) {
+      const d = roundDeltas[seat];
+      deltaDiv.textContent = `$: ${d >= 0 ? "+" : ""}${d}`;
+    }
+    box.appendChild(deltaDiv);
+
     const actDiv = document.createElement("div");
-    actDiv.className = "ai-action";
-    const act = lastActionPerSeat[seat];
-    if (act) {
-      if (act.cards.length === 0) {
-        actDiv.textContent = "PASS";
-      } else {
-        for (const c of act.cards) actDiv.appendChild(makeCardEl(c, true, false));
+    const isSeatToBeat = (toBeatSeat === seat);
+    actDiv.className = `ai-action${isSeatToBeat ? " to-beat" : ""}`;
+    if (over && game.hands[seat].length > 0) {
+      for (const c of game.hands[seat]) actDiv.appendChild(makeCardEl(c, true, false));
+    } else {
+      const act = lastActionPerSeat[seat];
+      if (act) {
+        if (act.cards.length === 0) {
+          actDiv.textContent = "Pass";
+        } else {
+          for (const c of act.cards) actDiv.appendChild(makeCardEl(c, true, isSeatToBeat));
+        }
       }
     }
     box.appendChild(actDiv);
     aiRow.appendChild(box);
   }
 
-  // 2. Render center table
-  const tz = document.getElementById("tableZone");
-  tz.innerHTML = "";
-  if (game.lastPlay) {
-    const lbl = document.createElement("div");
-    lbl.className = "table-label";
-    lbl.textContent = `Table to beat (by ${PLAYER_NAMES[game.lastPlayer]}): ${moveStr(game.lastPlay)}`;
-    tz.appendChild(lbl);
-    const row = document.createElement("div");
-    row.className = "table-cards";
-    for (const c of game.lastPlay.cards) row.appendChild(makeCardEl(c, false, true));
-    tz.appendChild(row);
-  } else {
-    const lbl = document.createElement("div");
-    lbl.className = "table-label";
-    lbl.style.color = "#aaffaa";
-    lbl.textContent = "Free Lead (Table Cleared)";
-    tz.appendChild(lbl);
+  // 2. Render player's own played cards area on the left (like Net Big2)
+  const myZone = document.getElementById("myPlayZone");
+  myZone.innerHTML = "";
+  const myCardsRow = document.createElement("div");
+  const isMyPlayToBeat = (toBeatSeat === 0);
+  myCardsRow.className = `my-play-cards${isMyPlayToBeat ? " to-beat" : ""}`;
+  const myAct = lastActionPerSeat[0];
+  if (myAct) {
+    if (myAct.cards.length === 0) {
+      myCardsRow.style.fontWeight = "bold";
+      myCardsRow.style.color = "#ffdddd";
+      myCardsRow.textContent = "Pass";
+    } else {
+      for (const c of myAct.cards) {
+        myCardsRow.appendChild(makeCardEl(c, false, isMyPlayToBeat));
+      }
+    }
+  }
+  myZone.appendChild(myCardsRow);
+
+  if (over && roundDeltas[0] !== null) {
+    const myDelta = document.createElement("div");
+    myDelta.className = "my-delta";
+    const d = roundDeltas[0];
+    myDelta.textContent = `$: ${d >= 0 ? "+" : ""}${d}`;
+    myZone.appendChild(myDelta);
   }
 
   // 3. Render human hand & prompt
@@ -653,18 +692,18 @@ function render() {
     promptEl.textContent = `Round Over — Winner: ${PLAYER_NAMES[game.checkWin()]}`;
     promptEl.style.color = "#ffee44";
   } else if (game.turn === 0) {
-    promptEl.textContent = "▼ Your turn (click cards to select)";
+    promptEl.textContent = "▼ Your turn";
     promptEl.style.color = "#ffee44";
   } else {
-    promptEl.textContent = `Waiting for ${PLAYER_NAMES[game.turn]}...`;
+    promptEl.textContent = `${PLAYER_NAMES[game.turn]}'s turn...`;
     promptEl.style.color = "#ffffff";
   }
-  document.getElementById("humanStats").textContent = `W: ${wins[0]} | $: ${dollars[0]}`;
+  document.getElementById("humanStats").innerHTML = `W: ${wins[0]} &nbsp;|&nbsp; $: ${dollars[0]}`;
 
   const handDiv = document.getElementById("humanHand");
   handDiv.innerHTML = "";
   for (const c of game.hands[0]) {
-    const el = makeCardEl(c, false, selectedCards.has(c));
+    const el = makeCardEl(c, false, false);
     if (selectedCards.has(c)) el.classList.add("selected");
     el.addEventListener("click", () => {
       if (over || game.turn !== 0) return;
@@ -686,11 +725,13 @@ function startNewRound() {
   roundNum++;
   document.getElementById("roundInfo").textContent = `Current Round: ${roundNum}`;
   document.getElementById("btnNextRound").disabled = true;
-  game = new Big2Game();
+  game = new Big2Game(lastWinnerSeat);
   selectedCards.clear();
   lastActionPerSeat = [null, null, null, null];
-  logMsg(`=== Round ${roundNum} (Starter: ${PLAYER_NAMES[game.turn]}) ===`);
-  document.getElementById("statusBar").textContent = `Round ${roundNum} started — ${PLAYER_NAMES[game.turn]} holds 3♦`;
+  roundDeltas = [null, null, null, null];
+  const reason = (lastWinnerSeat === null) ? "holds 3♦" : "won previous round";
+  logMsg(`=== Round ${roundNum} (${PLAYER_NAMES[game.turn]} starts — ${reason}) ===`);
+  document.getElementById("statusBar").textContent = "Game started";
   render();
   scheduleTurn();
 }
@@ -702,7 +743,7 @@ function scheduleTurn() {
   }
   render();
   if (game.turn !== 0) {
-    aiTimer = setTimeout(runAITurn, 380);
+    aiTimer = setTimeout(runAITurn, 420);
   }
 }
 
@@ -715,16 +756,14 @@ function runAITurn() {
   let bestIdx = 0;
   for (let i = 1; i < scores.length; i++) if (scores[i] > scores[bestIdx]) bestIdx = i;
   const chosen = moves[bestIdx];
-  const sc = scores[bestIdx];
 
   if (chosen.cards.length > 0 && game.lastPlay === null) {
     lastActionPerSeat = [null, null, null, null];
   }
   lastActionPerSeat[seat] = chosen;
   game.makeMove(chosen);
-  logMsg(`P${seat}: ${moveStr(chosen)}  [${sc >= 0 ? "+" : ""}${sc.toFixed(3)}]`);
+  logMsg(`${PLAYER_NAMES[seat]}: ${moveStr(chosen)}`);
   if (game.lastPlay === null) {
-    logMsg(`  -> All passed! Trick won by ${PLAYER_NAMES[game.turn]}`);
     lastActionPerSeat = [null, null, null, null];
   }
   scheduleTurn();
@@ -732,6 +771,7 @@ function runAITurn() {
 
 function onGameOver() {
   const w = game.checkWin();
+  lastWinnerSeat = w;
   wins[w]++;
   const pens = [0, 1, 2, 3].map(p => {
     const n = game.hands[p].length;
@@ -739,12 +779,16 @@ function onGameOver() {
   });
   const totalPen = pens.reduce((a, b) => a + b, 0);
   for (let p = 0; p < 4; p++) {
-    if (p === w) dollars[p] += totalPen;
-    else dollars[p] -= pens[p];
+    if (p === w) {
+      roundDeltas[p] = totalPen;
+      dollars[p] += totalPen;
+    } else {
+      roundDeltas[p] = -pens[p];
+      dollars[p] -= pens[p];
+    }
   }
-  const penStr = [0, 1, 2, 3].filter(p => p !== w).map(p => `P${p}:-${pens[p]} (${game.hands[p].length} left)`).join(", ");
-  logMsg(`*** Round ${roundNum} Winner: ${PLAYER_NAMES[w]}! Penalties: ${penStr} ***`);
-  document.getElementById("statusBar").textContent = `Round ${roundNum} over — Winner: ${PLAYER_NAMES[w]}! Click 'Next Round' to continue.`;
+  logMsg(`*** ${PLAYER_NAMES[w]} wins Round ${roundNum}! ($: ${roundDeltas[0] >= 0 ? "+" : ""}${roundDeltas[0]}) ***`);
+  document.getElementById("statusBar").textContent = `Round ${roundNum} over — Winner: ${PLAYER_NAMES[w]}`;
   document.getElementById("btnNextRound").disabled = false;
   render();
 }
@@ -759,8 +803,8 @@ document.getElementById("btnSend").addEventListener("click", () => {
   const moves = game.validMoves();
   const matched = moves.find(mv => mv.cards.length === sel.length && mv.cards.every((c, i) => c === sel[i]));
   if (!matched) {
-    if (game.moves.length === 0 && !sel.includes(0)) {
-      document.getElementById("statusBar").textContent = "Invalid play: opening move must include 3♦!";
+    if (game.moves.length === 0 && game.mustInclude3D && !sel.includes(0)) {
+      document.getElementById("statusBar").textContent = "Invalid play: Round 1 opening move must include 3♦!";
     } else if (game.lastPlay) {
       document.getElementById("statusBar").textContent = `Invalid play: must beat ${moveStr(game.lastPlay)}!`;
     } else {
@@ -768,14 +812,12 @@ document.getElementById("btnSend").addEventListener("click", () => {
     }
     return;
   }
-  const [sc] = evalCandidateMoves([matched]);
   if (game.lastPlay === null) lastActionPerSeat = [null, null, null, null];
   lastActionPerSeat[0] = matched;
   selectedCards.clear();
   game.makeMove(matched);
-  logMsg(`You (P0): ${moveStr(matched)}  [${sc >= 0 ? "+" : ""}${sc.toFixed(3)}]`);
+  logMsg(`You: ${moveStr(matched)}`);
   if (game.lastPlay === null) {
-    logMsg(`  -> All passed! Trick won by ${PLAYER_NAMES[game.turn]}`);
     lastActionPerSeat = [null, null, null, null];
   }
   document.getElementById("statusBar").textContent = `You played ${moveStr(matched)}`;
@@ -788,9 +830,8 @@ document.getElementById("btnPass").addEventListener("click", () => {
   selectedCards.clear();
   lastActionPerSeat[0] = passMv;
   game.makeMove(passMv);
-  logMsg("You (P0): PASS");
+  logMsg("You: PASS");
   if (game.lastPlay === null) {
-    logMsg(`  -> All passed! Trick won by ${PLAYER_NAMES[game.turn]}`);
     lastActionPerSeat = [null, null, null, null];
   }
   document.getElementById("statusBar").textContent = "You passed";
@@ -801,17 +842,11 @@ document.getElementById("btnHint").addEventListener("click", () => {
   if (!game || game.turn !== 0) return;
   const moves = game.validMoves();
   const scores = evalCandidateMoves(moves);
-  const idxOrder = moves.map((_, i) => i).sort((a, b) => scores[b] - scores[a]);
-  const topStr = idxOrder.slice(0, 4).map(i => `${moveStr(moves[i])}: ${scores[i]>=0?"+":""}${scores[i].toFixed(3)}`).join(" | ");
-  logMsg(`AI Hint -> ${topStr}`);
-  const best = moves[idxOrder[0]];
+  let bestIdx = 0;
+  for (let i = 1; i < scores.length; i++) if (scores[i] > scores[bestIdx]) bestIdx = i;
+  const best = moves[bestIdx];
   selectedCards = new Set(best.cards);
-  render();
-});
-
-document.getElementById("btnReveal").addEventListener("click", () => {
-  revealAI = !revealAI;
-  document.getElementById("btnReveal").textContent = revealAI ? "Hide AI" : "Reveal AI";
+  document.getElementById("statusBar").textContent = `AI Hint suggests: ${moveStr(best)}`;
   render();
 });
 
@@ -827,10 +862,9 @@ document.getElementById("btnClearLog").addEventListener("click", () => {
     const { instance } = await WebAssembly.instantiate(bytes);
     wasmExports = instance.exports;
     wasmInputView = new Float32Array(wasmExports.memory.buffer, wasmExports.get_input_ptr(), IN_CHANNELS * 4 * 13);
-    logMsg("Loaded Tinygrad WASM module (big2_ai.wasm) — 0 external JS dependencies.");
     startNewRound();
   } catch (err) {
-    document.getElementById("statusBar").textContent = "Failed to load big2_ai.wasm (serve via `python -m http.server` in game-ai/web)";
+    document.getElementById("statusBar").textContent = "Failed to load big2_ai.wasm (serve via `python3 -m http.server` in game-ai/web)";
     console.error(err);
   }
 })();
