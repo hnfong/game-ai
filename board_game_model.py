@@ -13,7 +13,22 @@ from connect4 import Connect4
 CONNECT4_MODEL_PATH = "connect4.model.safetensors"
 
 
+# ---------------------------------------------------------------------------
+# Search & Simulation Scaffolding (MCTS + Tactical DFS + Self-Play)
+# ---------------------------------------------------------------------------
+# Perspective convention used throughout this file and `game.py`:
+#   Every board passed to the neural network is "normalized" (`game.normalized_board()`)
+#   so that `+1` is the player who JUST made a move, and `-1` is the opponent
+#   whose turn is next. Consequently, the model's value output in [-1, +1]
+#   always answers: "How good is this board for the player who just moved?"
+#   Both Player +1 and Player -1 therefore maximize (`argmax`) the model's score
+#   over their candidate moves.
+
 class _MCTSNode:
+  """One node in the Monte Carlo Tree Search (MCTS) lookahead tree.
+  All values (`value_sum`, `mean_value`, `proven`) are stored from the
+  perspective of `self.player_just_moved` (the player who played `self.move`
+  to reach this node)."""
   __slots__ = ("parent", "move", "player_just_moved", "visits", "value_sum", "children", "untried_moves", "terminal_winner", "is_terminal", "proven")
   def __init__(self, parent, move, player_just_moved, valid_moves=None, terminal_winner=0, is_terminal=False):
     self.parent = parent
@@ -25,6 +40,9 @@ class _MCTSNode:
     self.untried_moves = list(valid_moves) if valid_moves is not None else []
     self.terminal_winner = terminal_winner
     self.is_terminal = is_terminal
+    # `proven` tracks exact minimax outcomes (+1 forced win, -1 forced loss,
+    # 0 draw, or None if not yet proven) so MCTS never wastes simulations or
+    # blunders into a line whose exact outcome is already known.
     if is_terminal:
       self.proven = 1 if terminal_winner == player_just_moved else (-1 if terminal_winner == -player_just_moved else 0)
     else:
@@ -36,6 +54,9 @@ class _MCTSNode:
     return self.value_sum / self.visits if self.visits > 0 else 0.0
 
   def ucb_score(self, c_puct: float = 1.4) -> float:
+    # Upper Confidence Bound (UCB1): balances exploitation (high `mean_value()`,
+    # i.e. moves that look strong so far) against exploration (moves with few
+    # `visits` relative to `parent.visits`).
     return self.mean_value() + c_puct * math.sqrt(math.log(max(1, self.parent.visits)) / max(1, self.visits))
 
 
@@ -90,7 +111,15 @@ def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float
   """Expands all children of `node` in one batched neural-net evaluation, and
   whenever a child is close to terminal (immediate opponent win check or
   `end_closeness >= dfs_threshold`), switches to a shallow full-width DFS check
-  to prove exact win/loss (`+1` / `-1`)."""
+  to prove exact win/loss (`+1` / `-1`).
+
+  Why combine MCTS with shallow DFS at the leaves?
+  A neural value network evaluated only 1 ply ahead can easily miss that a
+  non-terminal move leaves the opponent an immediate winning reply on the next
+  turn (a 2-ply event). Checking 1-ply opponent wins upfront (`depth=1`) and
+  triggering a 2-ply minimax check (`depth=2`) when the network predicts the
+  game is near its end (`end_closeness >= dfs_threshold` or `|value| >= 0.45`)
+  gives MCTS exact tactical sharpness at the leaves without needing a deep tree."""
   batch_boards = []
   eval_children = []
   for m in list(node.untried_moves):
@@ -103,6 +132,8 @@ def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float
     ch = _MCTSNode(node, m, mover, valid_moves=sub_moves, terminal_winner=w, is_terminal=is_term)
     node.children[m] = ch
     if not is_term:
+      # Before querying the neural net, check if the opponent now has an
+      # immediate 1-move win. If so, playing `m` is a proven blunder (`-1`).
       opp_wins = _dfs_tactical_solve(game, depth=1)
       if opp_wins == 1:
         ch.proven = -1
@@ -126,6 +157,10 @@ def _expand_node_with_dfs(game, node: _MCTSNode, evaluator, dfs_threshold: float
       ends = np.abs(vals)
     for ch, (norm_b, m), val, end_c in zip(eval_children, batch_boards, vals, ends):
       v = float(np.clip(val, -1.0, 1.0))
+      # Trigger 2-ply full-width DFS if either the dedicated `end_closeness`
+      # logit (`end_c`) or the value magnitude (`|v|`) says the game is near
+      # completion. Using a separate `end_c` logit catches sharp/critical
+      # positions even when the net is unsure who is winning (`v ~ 0`).
       if float(end_c) >= dfs_threshold or abs(v) >= 0.45:
         game.make_move(m)
         dfs_res = _dfs_tactical_solve(game, depth=2)
@@ -160,6 +195,11 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
     for ch in root.children.values():
       root.visits += 1
       root.value_sum -= ch.mean_value()
+    # Save any root candidate moves proven to be forced wins (+1) or losses (-1)
+    # onto `game.tactical_samples`. During training, `unwind_normalized()` only
+    # sees the single move actually played; recording proven counterfactuals
+    # at the root teaches the neural net about the unplayed losing/winning
+    # branches too (so it also becomes a stronger 1-ply greedy player).
     if hasattr(game, "tactical_samples"):
       for m, ch in root.children.items():
         if ch.proven in (1, -1):
@@ -170,13 +210,18 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
   else:
     remaining_sims = n_simulations
 
+  # `_expand_node_with_dfs` evaluates all children of a node at once in a single
+  # batched GPU call, so `eval_budget` counts total leaf evaluations rather than
+  # outer loop iterations.
   eval_budget = max(0, n_simulations - len(root_moves)) if evaluator is not None else n_simulations
   for _ in range(remaining_sims):
     if root.proven is not None or eval_budget <= 0:
       break
     node = root
     depth = 0
-    # 1. Selection
+    # 1. Selection: walk down the tree choosing the child with highest UCB score.
+    #    Skip children whose exact outcome (`proven`) is already known unless all
+    #    children are proven.
     while not node.is_terminal and not node.untried_moves and node.children:
       unproven = [ch for ch in node.children.values() if ch.proven is None]
       pool = unproven if unproven else list(node.children.values())
@@ -190,7 +235,7 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
         _expand_node_with_dfs(game, node, evaluator)
         eval_budget -= len(node.children)
         best_ch = max(node.children.values(), key=lambda ch: ch.mean_value())
-        v = -best_ch.mean_value()  # value for `node.player_just_moved`
+        v = -best_ch.mean_value()  # negate because child value is from opponent's perspective
       else:
         m = node.untried_moves.pop(np.random.randint(len(node.untried_moves)))
         mover = game.turn
@@ -219,7 +264,8 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
     else:
       v = node.mean_value()
 
-    # 3. Backpropagation
+    # 3. Backpropagation: walk back up to the root, flipping the sign of `cur_v`
+    #    at every level because turns alternate between the two players.
     cur = node
     cur_v = v
     while cur is not None:
@@ -245,6 +291,12 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         print(game)
         move = int(input("Enter move: "))
       else:
+        # Fast non-model playout (used for random baseline games during training):
+        # takes any immediate 1-move win if available, otherwise plays a random
+        # valid move. While iterating over candidate moves, we also record
+        # immediate winning boards (+1.0) and moves that leave the opponent a
+        # 1-move win (-1.0) into `tactical_samples` so the neural net can learn
+        # 1-ply tactics from all candidate branches, not just the 1 chosen move.
         win = None
         for move in moves:
           game.make_move(move)
@@ -260,6 +312,8 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
       if mcts_simulations > 0:
         results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
       else:
+        # 1-ply greedy evaluation: test each candidate move `move`, normalize the
+        # resulting board so the mover is +1, and query `evaluator` in one batch.
         t = []
         for move in moves:
           game.make_move(move)
@@ -275,6 +329,16 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           print(x)
         move = int(input("Enter move: "))
       else:
+        # During training self-play (`temperature > 0`), sample moves via a
+        # softmax (Boltzmann) distribution over `results` instead of deterministic
+        # `argmax` or blind epsilon-random moves. Why?
+        # - Pure `argmax` is 100% deterministic, so repeated self-play games with
+        #   fixed weights would replay the exact same move sequence every time.
+        # - Blind epsilon-random moves can randomly blunder into a `-1.0` loss
+        #   late in a well-played game, corrupting the game outcome label for all
+        #   earlier moves in `unwind_normalized()`.
+        # - Softmax sampling explores alternative good moves in the opening while
+        #   giving near-zero probability to proven `-1.0` blunders.
         if not ask_for_input and temperature > 0:
           decay_move = getattr(game, "TEMP_DECAY_MOVE", 8)
           eff_temp = temperature if len(game.moves) < decay_move else temperature * 0.35
@@ -297,6 +361,22 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
   return game
 
 class Connect4Model:
+  """Small convolutional value network for 6x7 Connect 4 boards.
+
+  Architectural note (why `pool=False` by default):
+  Three 2x2 convolutions with stride 1 reduce a (6, 7) board through
+  (6, 7) -> (5, 6) -> (4, 5) -> (3, 4), where each cell of the (3, 4) feature
+  map has a 4x4 receptive field (matching Connect 4's 4-in-a-row streak length).
+  Applying a 2x2 stride-2 `max_pool2d` to a (3, 4) map would round `3 // 2 = 1`
+  and discard row index 2 of the feature map — which is the ONLY row that sees
+  row 5 (the bottom row) of the 6x7 board! Keeping `pool=False` preserves all
+  3x4 spatial cells (`pool=True` is kept only for loading older ablation models).
+
+  Output logits (`out_dim=2`):
+  - Logit 0 (`value` in [-1, 1]): expected game outcome from the mover's perspective.
+  - Logit 1 (`end_closeness` in [0, 1]): how close the game is to ending
+    (`move_idx / total_moves`), used by MCTS (`_expand_node_with_dfs`) to trigger
+    tactical DFS even when `value` is near 0."""
   def __init__(self, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True, out_dim=2):
     self.out_dim = out_dim
     self.layers: List[Callable[[Tensor], Tensor]] = [
@@ -337,6 +417,12 @@ def load_model(path: str) -> Connect4Model:
   return model
 
 def _raw_evaluate_boards(model, game, boards):
+  # `@TinyJit` compiles the forward pass into a reusable Metal/CPU kernel, but
+  # requires a fixed input tensor shape. Since a Connect 4 turn has at most 7
+  # valid moves (`n <= 7`), we pad small batches to `(7, 1, H, W)` so all single-node
+  # evaluations share one compiled JIT kernel (~45x faster than un-JITted calls).
+  # `Context(TRAINING=0)` ensures `BatchNorm2d` uses running statistics rather
+  # than normalizing across the padded batch during self-play inside `train()`.
   n = len(boards)
   if n <= 7:
     if not hasattr(model, "_jit_eval"):
@@ -392,18 +478,47 @@ def train(game_cls=Connect4):
   updates_per_step = int(os.environ.get("C4_UPDATES_PER_STEP", str(game_cls.TRAIN_UPDATES_PER_STEP)))
   prewarm_games = int(os.environ.get("C4_PREWARM_GAMES", str(game_cls.TRAIN_PREWARM_GAMES)))
 
+  # Rolling Replay Buffer (`X_buf`, `Y_buf`):
+  # Why use a replay buffer instead of training only on the games just played in
+  # the current `train_step()`?
+  # 1. Prevents "catastrophic forgetting": positions from a single game are
+  #    heavily correlated (e.g. if a game stays in columns 2..4, training only on
+  #    that game overwrites weights needed to block threats in column 0 or 6).
+  #    Sampling mini-batches uniformly from a large buffer of past games keeps
+  #    every gradient step balanced across the whole board.
+  # 2. GPU utilization & sample efficiency: simulating an MCTS game on the CPU
+  #    takes ~100x longer than one GPU gradient step (`_jit_step`). Retaining
+  #    boards in a buffer lets us run multiple fast GPU updates (`updates_per_step`)
+  #    per simulated game instead of throwing each game away after one update.
   X_buf = np.zeros((buffer_cap, 1, game_cls.HEIGHT, game_cls.WIDTH), dtype=np.float32)
   Y_buf = np.zeros((buffer_cap, 2), dtype=np.float32)
   buf_state = [0, 0]  # [write_ptr, current_size]
 
   def _append_game(game):
     xs, ys = [], []
+    # `unwind_normalized()` walks backward from the final move (`move_idx == total_moves`)
+    # to the first move (`move_idx == 1`), normalizing each board so the player
+    # who just moved is +1.
+    # Discounting the label by `closeness = move_idx / total_moves` assigns
+    # strong +/-1 targets to the decisive moves at the end of the game and softer
+    # targets near 0 to early opening moves whose connection to the final outcome
+    # is noisy.
+    # Note: we augment boards via `game.symmetries(board)` (left-right reflection
+    # in Connect 4), NOT by negating the board (`-board`). Negating a normalized
+    # board swaps +1 and -1, which violates turn parity and, on terminal boards,
+    # creates impossible states where -1 already has 4-in-a-row after +1 moved.
     for x in game.unwind_normalized():
       winner, total_moves, move_idx, move, board = x
       if move_idx > 0:
         closeness = move_idx / total_moves
         y_value = winner * closeness
         target = (y_value, closeness)
+        # Oversample the last 2 plies (`total_moves - move_idx <= 1`):
+        # - `move_idx == total_moves` is the winning move (+1.0).
+        # - `move_idx == total_moves - 1` is the opponent's prior move that
+        #   failed to block the threat (labeled near -1.0).
+        # Emphasizing these two plies teaches the net to both take wins and
+        # penalize leaving an unblocked threat.
         repeat = 5 if total_moves - move_idx <= 1 else 1
         for _ in range(repeat):
           for sym_b in game.symmetries(board):
@@ -431,10 +546,17 @@ def train(game_cls=Connect4):
     buf_state[0] = (w_ptr + n) % buffer_cap
     buf_state[1] = min(buffer_cap, sz + n)
 
+  # Pre-warm the replay buffer before step 0 so early mini-batches are drawn
+  # from a diverse pool of thousands of boards rather than overfitting to the
+  # first 1-2 games (at step 0 the model weights are random anyway, so fast
+  # non-model playouts give broad initial coverage in ~1-2 seconds).
   for _ in range(prewarm_games):
     _append_game(simulate_game(game_cls))
 
   def train_step() -> Tensor:
+    # Mix online MCTS self-play (which explores realistic strategic lines as the
+    # model improves) with fast non-model playouts (which maintain broad random
+    # coverage across the board so the model doesn't narrow onto one opening).
     _append_game(simulate_game(
       game_cls,
       evaluator=ev,
