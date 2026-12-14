@@ -8,7 +8,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 from tinygrad.helpers import fetch
 
-from connect4 import Connect4
+from connect4 import Connect4, Connect4Model
 from big2 import Big2, format_move
 
 CONNECT4_MODEL_PATH = "connect4.model.safetensors"
@@ -409,40 +409,22 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
   return game
 
 class BoardGameModel:
-  """Small convolutional value network for 2D grid games (`(height, width)`).
-
-  Architectural note (why `pool=False` by default):
-  Three 2x2 convolutions with stride 1 reduce a `(H, W)` board by 3 along each
-  spatial dimension (`(H, W) -> (H-1, W-1) -> (H-2, W-2) -> (H-3, W-3)`), where
-  each cell of the `(H-3, W-3)` feature map has a 4x4 receptive field.
-  On a 6x7 Connect 4 board, `(H-3, W-3) = (3, 4)`. Applying a 2x2 stride-2
-  `max_pool2d` to a `(3, 4)` map would round `3 // 2 = 1` and discard row
-  index 2 of the feature map — which is the ONLY row that sees row 5 (the
-  bottom row) of the 6x7 board! Keeping `pool=False` preserves all `(H-3)x(W-3)`
-  spatial cells (`pool=True` is kept only for loading older ablation models).
-
-  Output logits (`out_dim=2`):
-  - Logit 0 (`value` in [-1, 1]): expected game outcome from the mover's perspective.
-  - Logit 1 (`end_closeness` in [0, 1]): how close the game is to ending
-    (`move_idx / total_moves`), used by MCTS (`_expand_node_with_dfs`) to trigger
-    tactical DFS even when `value` is near 0."""
-  def __init__(self, height=Connect4.HEIGHT, width=Connect4.WIDTH, in_channels=1, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True, out_dim=2, flat_dim=None):
+  """Default generic 2D convolutional model for grid games that have not yet
+  defined their own custom model class."""
+  def __init__(self, height=4, width=13, in_channels=1, c1=24, c2=48, c3=48, h=48, out_dim=2, flat_dim=None):
     self.in_channels = in_channels
     self.out_dim = out_dim
     if flat_dim is None:
       fh, fw = max(1, height - 3), max(1, width - 3)
-      if pool:
-        fh, fw = fh // 2, fw // 2
       flat_dim = c3 * fh * fw
     self.layers: List[Callable[[Tensor], Tensor]] = [
       nn.Conv2d(in_channels, c1, 2), Tensor.relu,
       nn.Conv2d(c1, c2, 2), Tensor.relu,
       nn.Conv2d(c2, c3, 2), Tensor.relu,
       nn.BatchNorm2d(c3),
-      *([Tensor.max_pool2d] if pool else []),
       lambda x: x.flatten(1),
       nn.Linear(flat_dim, h),
-      *([Tensor.relu] if h_relu else []),
+      Tensor.relu,
       nn.Linear(h, out_dim),
       ]
 
@@ -452,25 +434,21 @@ class BoardGameModel:
     for i in range(len(self.layers)):
       print(x.sequential(self.layers[:i+1]).shape)
 
-# Alias for backward compatibility
-Connect4Model = BoardGameModel
 
-def load_model(path: str) -> BoardGameModel:
+def load_model(path: str, game_cls=Connect4):
   if not os.path.exists(path) and os.path.exists(f"{path}.model.safetensors"):
     path = f"{path}.model.safetensors"
   elif not os.path.exists(path) and os.path.exists(f"{path}.safetensors"):
     path = f"{path}.safetensors"
   state_dict = safe_load(path)
+  if hasattr(game_cls, "load_model_from_state_dict"):
+    return game_cls.load_model_from_state_dict(state_dict)
   c1, in_channels = state_dict["layers.0.weight"].shape[:2]
   c2 = state_dict["layers.2.weight"].shape[0]
   c3 = state_dict["layers.4.weight"].shape[0]
-  pool = "layers.8.weight" not in state_dict
-  lin1_key = "layers.9.weight" if pool else "layers.8.weight"
-  h, flat_dim = state_dict[lin1_key].shape
-  h_relu = "layers.10.weight" in state_dict and not pool
-  last_key = "layers.10.weight" if ("layers.10.weight" in state_dict) else "layers.9.weight"
-  out_dim = state_dict[last_key].shape[0]
-  model = BoardGameModel(in_channels=in_channels, c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu, out_dim=out_dim, flat_dim=flat_dim)
+  h, flat_dim = state_dict["layers.8.weight"].shape
+  out_dim = state_dict["layers.10.weight"].shape[0]
+  model = BoardGameModel(in_channels=in_channels, c1=c1, c2=c2, c3=c3, h=h, out_dim=out_dim, flat_dim=flat_dim)
   load_state_dict(model, state_dict)
   return model
 
@@ -520,8 +498,8 @@ def make_evaluator(model):
 
 def train(game_cls=Connect4):
   in_ch = getattr(game_cls, "IN_CHANNELS", 1)
-  model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
-  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
+  model = game_cls.make_model() if hasattr(game_cls, "make_model") else BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
+  model.print_layer_shapes(Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
   ev = make_evaluator(model)
 
@@ -657,8 +635,8 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
     if ":mcts" in spec:
       base, _, rest = spec.partition(":mcts")
       sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("C4_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
-      return spec, load_model(base), sims
-    return spec, load_model(spec), 0
+      return spec, load_model(base, game_cls=game_cls), sims
+    return spec, load_model(spec, game_cls=game_cls), 0
 
   name1, m1, sims1 = _parse_spec(model1_path)
   name2, m2, sims2 = _parse_spec(model2_path)
@@ -793,9 +771,9 @@ def run(model_path: str = None, game_cls=Connect4):
   elif ":greedy" in model_path:
     model_path, _, _ = model_path.partition(":greedy")
     mcts_sims = 0
-  model = load_model(model_path)
+  model = load_model(model_path, game_cls=game_cls)
   in_ch = getattr(game_cls, "IN_CHANNELS", 1)
-  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
+  model.print_layer_shapes(Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   if sys.stdin.isatty():
     game = simulate_game(
       game_cls,
