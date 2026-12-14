@@ -40,21 +40,21 @@ class Big2Model:
 
   Why these kernel shapes instead of generic `2x2` convolutions?
   - In Big 2, suits (`0..3`) are not spatial neighbors: a pair of 8D (row 0) and
-    8S (row 3) spans rows 0 and 3. Using `kernel_size=(4, 2)` in Layer 1 spans
-    all 4 suits at once (`height: 4 -> 1`) across 2 adjacent ranks (`13 -> 12`),
-    so Layer 1 immediately detects Pairs, Triples, and Four-of-a-Kind in any
-    suit combination!
-  - Layers 2 and 3 (`kernel_size=(1, 3)` then `(1, 2)`) slide along the rank
-    axis (`12 -> 10 -> 9`), giving each of the 9 output positions a receptive
-    field of `4 suits x 5 consecutive ranks` (a full 5-card Straight / Straight
-    Flush)."""
-  def __init__(self, in_channels=215, out_dim=2):
+    8S (row 3) spans rows 0 and 3. Using `kernel_size=(4, 1)` in Layer 1 spans
+    all 4 suits of a single rank at once (`height: 4 -> 1`, `width: 13 -> 13`),
+    forming a clean per-rank summary (detecting Pairs, Triples, and Four-of-a-Kind
+    in any suit combination without blurring adjacent ranks or hand-count columns).
+  - Layers 2 and 3 (`kernel_size=(1, 3)` then `(1, 3)` when `k1_w=1`, or `(1, 2)`
+    when `k1_w=2`) slide along the rank axis so each output cell has a receptive
+    field of `4 suits x 5 consecutive ranks` (a full 5-card Straight)."""
+  def __init__(self, in_channels=215, out_dim=2, k1_w=1):
     self.in_channels = in_channels
     self.out_dim = out_dim
+    k3_w = 3 if k1_w == 1 else 2
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(in_channels, 48, (4, 2)), Tensor.relu,
+      nn.Conv2d(in_channels, 48, (4, k1_w)), Tensor.relu,
       nn.Conv2d(48, 64, (1, 3)), Tensor.relu,
-      nn.Conv2d(64, 64, (1, 2)), Tensor.relu,
+      nn.Conv2d(64, 64, (1, k3_w)), Tensor.relu,
       nn.BatchNorm2d(64),
       lambda x: x.flatten(1),
       nn.Linear(64 * 1 * 9, 64), Tensor.relu,
@@ -340,23 +340,28 @@ class Big2(Game):
     return self.check_win() != -1
 
   def final_scores(self) -> dict[int, float]:
-    """Returns each player's final score in `[-1.0, 0.0]` at game end:
-    - Winner (`0` cards left): `0.0` (0 penalty points).
-    - Losers: `-penalty / 26.0`, where `penalty = cards_left` (doubled if
-      `cards_left >= 10`, tripled if `cards_left == 13`, matching traditional
-      Big 2 penalty rules)."""
-    scores = {}
+    """Returns each player's zero-sum centered final score in `[-1.0, +1.0]`
+    at game end:
+    - First, each player's raw penalty is `0` for the winner (`0` cards left),
+      `cards_left` for `<10` cards, `2 * cards_left` for `10..12` cards, and
+      `3 * 13 = 39` for all 13 cards left.
+    - Then we subtract the table average penalty across the 4 players so the
+      4 scores sum to `0.0` (the winner gets a positive reward `+avg_penalty / 26.0`,
+      and players with more cards than average get negative rewards). This keeps
+      value targets centered around `0` across `[-1, +1]`, matching 2-player games."""
+    penalties = {}
     for p in range(4):
       n = len(self.hands[p])
       if n == 0:
-        scores[p] = 0.0
+        penalties[p] = 0.0
       elif n == 13:
-        scores[p] = -39.0 / 39.0
+        penalties[p] = 39.0
       elif n >= 10:
-        scores[p] = -(2.0 * n) / 26.0
+        penalties[p] = 2.0 * n
       else:
-        scores[p] = -float(n) / 26.0
-    return scores
+        penalties[p] = float(n)
+    mean_pen = sum(penalties.values()) / 4.0
+    return {p: float(np.clip((mean_pen - penalties[p]) / 20.0, -1.0, 1.0)) for p in range(4)}
 
   def observe(self, player=None) -> np.ndarray:
     """Constructs the `(215, 4, 13)` observation tensor from `player`'s POV
@@ -436,12 +441,15 @@ class Big2(Game):
     )
 
   @classmethod
-  def make_model(cls, out_dim=2):
-    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim)
+  def make_model(cls, out_dim=2, k1_w=1):
+    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim, k1_w=k1_w)
 
   @classmethod
   def load_model_from_state_dict(cls, state_dict):
+    # Shim to support comparing `k1_w=2` (`big2_4x2`: `(4,2)->(1,3)->(1,2)`)
+    # against `k1_w=1` (`big2_4x1`: `(4,1)->(1,3)->(1,3)`).
+    k1_w = state_dict["layers.0.weight"].shape[3]
     out_dim = state_dict["layers.10.weight"].shape[0]
-    model = cls.make_model(out_dim=out_dim)
+    model = cls.make_model(out_dim=out_dim, k1_w=k1_w)
     load_state_dict(model, state_dict)
     return model

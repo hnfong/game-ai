@@ -319,7 +319,8 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
               if len(m[0]) == len(game.hands[game.turn]):
                 game.make_move(m)
                 move = m
-                game.tactical_samples.append((game.normalized_board(), 0.0))
+                win_sc = game.final_scores()[game.last_player] if hasattr(game, "final_scores") else 1.0
+                game.tactical_samples.append((game.normalized_board(), win_sc))
                 game.unwind_move()
                 break
         else:
