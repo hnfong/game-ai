@@ -1,4 +1,10 @@
+import os
 import sys
+
+# Avoid macOS Objective-C autorelease pool collision between Tk 9.0's mainloop
+# and tinygrad's Metal Objective-C bridge (`objc_autoreleasePoolPop` crash).
+os.environ.setdefault("DEV", "CPU")
+
 import tkinter as tk
 from tkinter import scrolledtext
 import numpy as np
