@@ -31,6 +31,7 @@ class Game:
   PLAY_MCTS_SIMS = 48
   TRAIN_TEMPERATURE = 0.25
   TEMP_DECAY_MOVE = 6
+  MAX_MOVES = 9
 
   def __init__(self):
     self.board = np.zeros((0, 0))
@@ -54,6 +55,15 @@ class Game:
     """Returns a copy of `self.board` normalized so that the player who just
     moved (`-self.turn`) is `+1` and the player to move next (`self.turn`) is `-1`."""
     return self.board.copy() if self.turn == -1 else (-self.board).copy()
+
+  def observe(self, player=None):
+    """Returns the observable state tensor/array from `player`'s perspective
+    (defaults to the player who just moved, matching `normalized_board()`).
+    Games with >2 players or imperfect information (e.g. hidden cards) can
+    override this without changing the search/training scaffolding."""
+    if player is None or player == -self.turn:
+      return self.normalized_board()
+    return self.board.copy() if player == 1 else (-self.board).copy()
 
   def symmetries(self, board):
     """Returns symmetry-equivalent board states with the same value label.

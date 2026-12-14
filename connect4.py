@@ -6,6 +6,8 @@ class Connect4(Game):
   WIDTH = 7
   HEIGHT = 6
   STREAK = 4
+  MAX_MOVES = WIDTH
+  MODEL_PATH = "connect4.model.safetensors"
 
   # Connect 4 has branching factor <= 7 and games of length 7..42 (avg ~20 moves,
   # yielding ~80-100 board samples per game including horizontal symmetries and
