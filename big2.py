@@ -1,5 +1,8 @@
 from itertools import combinations
+from typing import List, Callable
 import numpy as np
+from tinygrad import Tensor, nn
+from tinygrad.nn.state import load_state_dict
 
 from game import Game
 
@@ -29,6 +32,40 @@ def format_move(move) -> str:
   if ctype == 5:
     return f"{cards_s} ({FIVE_CARD_NAMES[key[0]]})"
   return cards_s
+
+
+class Big2Model:
+  """Convolutional value network tailored to Big 2's `(215, 4, 13)`
+  (`Channels x 4 Suits x 13 Ranks`) observation tensor.
+
+  Why these kernel shapes instead of generic `2x2` convolutions?
+  - In Big 2, suits (`0..3`) are not spatial neighbors: a pair of 8D (row 0) and
+    8S (row 3) spans rows 0 and 3. Using `kernel_size=(4, 2)` in Layer 1 spans
+    all 4 suits at once (`height: 4 -> 1`) across 2 adjacent ranks (`13 -> 12`),
+    so Layer 1 immediately detects Pairs, Triples, and Four-of-a-Kind in any
+    suit combination!
+  - Layers 2 and 3 (`kernel_size=(1, 3)` then `(1, 2)`) slide along the rank
+    axis (`12 -> 10 -> 9`), giving each of the 9 output positions a receptive
+    field of `4 suits x 5 consecutive ranks` (a full 5-card Straight / Straight
+    Flush)."""
+  def __init__(self, in_channels=215, out_dim=2):
+    self.in_channels = in_channels
+    self.out_dim = out_dim
+    self.layers: List[Callable[[Tensor], Tensor]] = [
+      nn.Conv2d(in_channels, 48, (4, 2)), Tensor.relu,
+      nn.Conv2d(48, 64, (1, 3)), Tensor.relu,
+      nn.Conv2d(64, 64, (1, 2)), Tensor.relu,
+      nn.BatchNorm2d(64),
+      lambda x: x.flatten(1),
+      nn.Linear(64 * 1 * 9, 64), Tensor.relu,
+      nn.Linear(64, out_dim),
+    ]
+
+  def __call__(self, x: Tensor) -> Tensor: return x.sequential(self.layers)
+
+  def print_layer_shapes(self, x: Tensor):
+    for i in range(len(self.layers)):
+      print(x.sequential(self.layers[:i+1]).shape)
 
 
 class Big2(Game):
@@ -397,3 +434,14 @@ class Big2(Game):
       f"Table: {last_s} (by P{self.last_player}, passes={self.passes_in_row})\n"
       f"P0 Hand: [{p0_hand}]"
     )
+
+  @classmethod
+  def make_model(cls, out_dim=2):
+    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim)
+
+  @classmethod
+  def load_model_from_state_dict(cls, state_dict):
+    out_dim = state_dict["layers.10.weight"].shape[0]
+    model = cls.make_model(out_dim=out_dim)
+    load_state_dict(model, state_dict)
+    return model
