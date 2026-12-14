@@ -38,23 +38,31 @@ class Big2Model:
   """Convolutional value network tailored to Big 2's `(215, 4, 13)`
   (`Channels x 4 Suits x 13 Ranks`) observation tensor.
 
-  Why these kernel shapes instead of generic `2x2` convolutions?
+  Why these kernel shapes instead of generic `2x2` or `(4, 1)` convolutions?
   - In Big 2, suits (`0..3`) are not spatial neighbors: a pair of 8D (row 0) and
-    8S (row 3) spans rows 0 and 3. Using `kernel_size=(4, 1)` in Layer 1 spans
-    all 4 suits of a single rank at once (`height: 4 -> 1`, `width: 13 -> 13`),
-    forming a clean per-rank summary (detecting Pairs, Triples, and Four-of-a-Kind
-    in any suit combination without blurring adjacent ranks or hand-count columns).
-  - Layers 2 and 3 (`kernel_size=(1, 3)` then `(1, 3)` when `k1_w=1`, or `(1, 2)`
-    when `k1_w=2`) slide along the rank axis so each output cell has a receptive
-    field of `4 suits x 5 consecutive ranks` (a full 5-card Straight)."""
-  def __init__(self, in_channels=215, out_dim=2, k1_w=1):
+    8S (row 3) spans rows 0 and 3. Using height 4 in Layer 1 (`kernel_size=(4, 2)`)
+    spans all 4 suits at once (`height: 4 -> 1`), so Layer 1 immediately detects
+    Pairs, Triples, and Four-of-a-Kind in any suit combination, while individual
+    filters among the 48 output channels can also specialize in single suits
+    (preserving flush and suit-tiebreaker info in the channel dimension).
+  - Why width 2 (`(4, 2)`) instead of `(4, 1)` in Layer 1?
+    In our 200-game ablation (`ec33a1a`..`981f616`), `(4, 2) -> (1, 3) -> (1, 2)`
+    beat `(4, 1) -> (1, 3) -> (1, 3)` 55.5% to 44.5%: a `(4, 2)` filter is a
+    strict superset of `(4, 1)` (it can set its 2nd column of weights to 0 to
+    act as a pure single-rank filter, while also being able to compare 2
+    adjacent ranks or detect the `1 -> 0` step edge in the thermometer
+    hand-count channels right in Layer 1).
+  - Layers 2 and 3 (`kernel_size=(1, 3)` then `(1, 2)`) slide along the rank
+    axis (`12 -> 10 -> 9`), giving each of the 9 output positions a receptive
+    field of `4 suits x 5 consecutive ranks` (a full 5-card Straight / Straight
+    Flush)."""
+  def __init__(self, in_channels=215, out_dim=2):
     self.in_channels = in_channels
     self.out_dim = out_dim
-    k3_w = 3 if k1_w == 1 else 2
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(in_channels, 48, (4, k1_w)), Tensor.relu,
+      nn.Conv2d(in_channels, 48, (4, 2)), Tensor.relu,
       nn.Conv2d(48, 64, (1, 3)), Tensor.relu,
-      nn.Conv2d(64, 64, (1, k3_w)), Tensor.relu,
+      nn.Conv2d(64, 64, (1, 2)), Tensor.relu,
       nn.BatchNorm2d(64),
       lambda x: x.flatten(1),
       nn.Linear(64 * 1 * 9, 64), Tensor.relu,
@@ -441,15 +449,12 @@ class Big2(Game):
     )
 
   @classmethod
-  def make_model(cls, out_dim=2, k1_w=1):
-    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim, k1_w=k1_w)
+  def make_model(cls, out_dim=2):
+    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim)
 
   @classmethod
   def load_model_from_state_dict(cls, state_dict):
-    # Shim to support comparing `k1_w=2` (`big2_4x2`: `(4,2)->(1,3)->(1,2)`)
-    # against `k1_w=1` (`big2_4x1`: `(4,1)->(1,3)->(1,3)`).
-    k1_w = state_dict["layers.0.weight"].shape[3]
     out_dim = state_dict["layers.10.weight"].shape[0]
-    model = cls.make_model(out_dim=out_dim, k1_w=k1_w)
+    model = cls.make_model(out_dim=out_dim)
     load_state_dict(model, state_dict)
     return model
