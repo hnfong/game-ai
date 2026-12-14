@@ -51,6 +51,9 @@ class Game:
   def check_win(self) -> int:
     raise NotImplementedError
 
+  def is_over(self) -> bool:
+    return bool(self.check_win())
+
   def normalized_board(self):
     """Returns a copy of `self.board` normalized so that the player who just
     moved (`-self.turn`) is `+1` and the player to move next (`self.turn`) is `-1`."""

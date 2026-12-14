@@ -9,8 +9,13 @@ from tinygrad import Tensor, dtypes
 from tinygrad.helpers import fetch
 
 from connect4 import Connect4
+from big2 import Big2, format_move
 
 CONNECT4_MODEL_PATH = "connect4.model.safetensors"
+GAMES = {
+  "connect4": Connect4,
+  "big2": Big2,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -285,57 +290,89 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
 
 def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulations: int = 0, temperature: float = 0.0):
   game = games_cls()
+  human_player = 0 if len(game.PLAYERS) > 2 else 1
   while moves := game.valid_moves():
     if evaluator is None and mcts_simulations <= 0:
-      if ask_for_input and game.turn == 1:
+      if ask_for_input and game.turn == human_player:
         print(game)
-        move = int(input("Enter move: "))
-      else:
-        # Fast non-model playout (used for random baseline games during training):
-        # takes any immediate 1-move win if available, otherwise plays a random
-        # valid move. While iterating over candidate moves, we also record
-        # immediate winning boards (+1.0) and moves that leave the opponent a
-        # 1-move win (-1.0) into `tactical_samples` so the neural net can learn
-        # 1-ply tactics from all candidate branches, not just the 1 chosen move.
-        win = None
-        safe_moves = []
-        for move in moves:
-          game.make_move(move)
-          if game.check_win():
-            if win is None:
-              win = move
-            game.tactical_samples.append((game.normalized_board(), 1.0))
-          elif _dfs_tactical_solve(game, depth=1) == 1:
-            game.tactical_samples.append((game.normalized_board(), -1.0))
-          else:
-            safe_moves.append(move)
-          game.unwind_move()
-        if win is not None:
-          move = win
-        elif safe_moves and np.random.rand() < 0.7:
-          move = np.random.choice(safe_moves)
+        if len(game.PLAYERS) > 2:
+          for idx_m, m in enumerate(moves):
+            print(f"  [{idx_m}] {format_move(m)}")
+          move = moves[int(input("Enter move index: "))]
         else:
-          move = np.random.choice(moves)
+          move = int(input("Enter move: "))
+      else:
+        if len(game.PLAYERS) > 2:
+          # Stratified random playout for multi-player card games: prefer
+          # non-pass moves when available and weight towards multi-card plays
+          # so 5-card hands and pairs aren't always broken into singles.
+          non_pass = [m for m in moves if m]
+          if non_pass:
+            weights = np.array([len(m[0]) ** 1.5 for m in non_pass], dtype=np.float64)
+            weights /= weights.sum()
+            move = non_pass[int(np.random.choice(len(non_pass), p=weights))]
+          else:
+            move = moves[0]
+          # Also check if any move immediately empties our hand (1-move win)
+          if any(len(m[0]) == len(game.hands[game.turn]) for m in non_pass):
+            for m in non_pass:
+              if len(m[0]) == len(game.hands[game.turn]):
+                game.make_move(m)
+                move = m
+                game.tactical_samples.append((game.normalized_board(), 0.0))
+                game.unwind_move()
+                break
+        else:
+          # Fast non-model playout (used for random baseline games during training):
+          # takes any immediate 1-move win if available, otherwise plays a random
+          # valid move. While iterating over candidate moves, we also record
+          # immediate winning boards (+1.0) and moves that leave the opponent a
+          # 1-move win (-1.0) into `tactical_samples` so the neural net can learn
+          # 1-ply tactics from all candidate branches, not just the 1 chosen move.
+          win = None
+          safe_moves = []
+          for move in moves:
+            game.make_move(move)
+            if game.check_win():
+              if win is None:
+                win = move
+              game.tactical_samples.append((game.normalized_board(), 1.0))
+            elif _dfs_tactical_solve(game, depth=1) == 1:
+              game.tactical_samples.append((game.normalized_board(), -1.0))
+            else:
+              safe_moves.append(move)
+            game.unwind_move()
+          if win is not None:
+            move = win
+          elif safe_moves and np.random.rand() < 0.7:
+            move = np.random.choice(safe_moves)
+          else:
+            move = np.random.choice(moves)
     else:
       if mcts_simulations > 0:
         results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
       else:
         # 1-ply greedy evaluation: test each candidate move `move`, normalize the
-        # resulting board so the mover is +1, and query `evaluator` in one batch.
+        # resulting board so the mover is +1 (or Seat 0), and query `evaluator` in one batch.
         t = []
         for move in moves:
           game.make_move(move)
           t.append(game.normalized_board())
           game.unwind_move()
         results = evaluator(game, t)
-      if ask_for_input and game.turn == 1:
+      if ask_for_input and game.turn == human_player:
         print(game)
-        if evaluator is not None:
+        if evaluator is not None and len(game.PLAYERS) == 2:
           print(evaluator(game, [game.board]))
           print(evaluator(game, [-game.board]))
-        for x in zip(results, moves):
-          print(x)
-        move = int(input("Enter move: "))
+        if len(game.PLAYERS) > 2:
+          for idx_m, (r, m) in enumerate(zip(results, moves)):
+            print(f"  [{idx_m:2d}] {r:+.4f}  {format_move(m)}")
+          move = moves[int(input("Enter move index: "))]
+        else:
+          for x in zip(results, moves):
+            print(x)
+          move = int(input("Enter move: "))
       else:
         # During training self-play (`temperature > 0`), sample moves via a
         # softmax (Boltzmann) distribution over `results` instead of deterministic
@@ -359,12 +396,15 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
           move = moves[int(np.argmax(results))]
 
         if ask_for_input:
-          for x in zip(results, moves):
-            print(x)
-          print(f"AI moves: {move}")
+          if len(game.PLAYERS) > 2:
+            print(f"P{game.turn} AI plays: {format_move(move)} (score {np.max(results):+.4f})")
+          else:
+            for x in zip(results, moves):
+              print(x)
+            print(f"AI moves: {move}")
 
     game.make_move(move)
-    if game.check_win():
+    if game.is_over():
       return game
   return game
 
@@ -386,7 +426,8 @@ class BoardGameModel:
   - Logit 1 (`end_closeness` in [0, 1]): how close the game is to ending
     (`move_idx / total_moves`), used by MCTS (`_expand_node_with_dfs`) to trigger
     tactical DFS even when `value` is near 0."""
-  def __init__(self, height=Connect4.HEIGHT, width=Connect4.WIDTH, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True, out_dim=2, flat_dim=None):
+  def __init__(self, height=Connect4.HEIGHT, width=Connect4.WIDTH, in_channels=1, c1=24, c2=48, c3=48, h=48, pool=False, h_relu=True, out_dim=2, flat_dim=None):
+    self.in_channels = in_channels
     self.out_dim = out_dim
     if flat_dim is None:
       fh, fw = max(1, height - 3), max(1, width - 3)
@@ -394,7 +435,7 @@ class BoardGameModel:
         fh, fw = fh // 2, fw // 2
       flat_dim = c3 * fh * fw
     self.layers: List[Callable[[Tensor], Tensor]] = [
-      nn.Conv2d(1, c1, 2), Tensor.relu,
+      nn.Conv2d(in_channels, c1, 2), Tensor.relu,
       nn.Conv2d(c1, c2, 2), Tensor.relu,
       nn.Conv2d(c2, c3, 2), Tensor.relu,
       nn.BatchNorm2d(c3),
@@ -420,7 +461,7 @@ def load_model(path: str) -> BoardGameModel:
   elif not os.path.exists(path) and os.path.exists(f"{path}.safetensors"):
     path = f"{path}.safetensors"
   state_dict = safe_load(path)
-  c1 = state_dict["layers.0.weight"].shape[0]
+  c1, in_channels = state_dict["layers.0.weight"].shape[:2]
   c2 = state_dict["layers.2.weight"].shape[0]
   c3 = state_dict["layers.4.weight"].shape[0]
   pool = "layers.8.weight" not in state_dict
@@ -429,7 +470,7 @@ def load_model(path: str) -> BoardGameModel:
   h_relu = "layers.10.weight" in state_dict and not pool
   last_key = "layers.10.weight" if ("layers.10.weight" in state_dict) else "layers.9.weight"
   out_dim = state_dict[last_key].shape[0]
-  model = BoardGameModel(c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu, out_dim=out_dim, flat_dim=flat_dim)
+  model = BoardGameModel(in_channels=in_channels, c1=c1, c2=c2, c3=c3, h=h, pool=pool, h_relu=h_relu, out_dim=out_dim, flat_dim=flat_dim)
   load_state_dict(model, state_dict)
   return model
 
@@ -437,11 +478,12 @@ def _raw_evaluate_boards(model, game, boards):
   # `@TinyJit` compiles the forward pass into a reusable Metal/CPU kernel, but
   # requires a fixed input tensor shape. Since a game turn has at most
   # `max_moves` valid moves (`7` in Connect 4), we pad small batches to
-  # `(max_moves, 1, H, W)` so all single-node evaluations share one compiled JIT
+  # `(max_moves, C, H, W)` so all single-node evaluations share one compiled JIT
   # kernel (~45x faster than un-JITted calls).
   # `Context(TRAINING=0)` ensures `BatchNorm2d` uses running statistics rather
   # than normalizing across the padded batch during self-play inside `train()`.
   n = len(boards)
+  in_ch = getattr(game, "IN_CHANNELS", 1)
   max_moves = getattr(game, "MAX_MOVES", game.HEIGHT * game.WIDTH)
   if n <= max_moves:
     if not hasattr(model, "_jit_eval"):
@@ -449,12 +491,12 @@ def _raw_evaluate_boards(model, game, boards):
         with Context(TRAINING=0):
           return model(x)
       model._jit_eval = TinyJit(_eval_fn)
-    padded = np.zeros((max_moves, 1, game.HEIGHT, game.WIDTH), dtype=np.float32)
-    padded[:n, 0] = boards
+    padded = np.zeros((max_moves, in_ch, game.HEIGHT, game.WIDTH), dtype=np.float32)
+    padded[:n] = np.asarray(boards, dtype=np.float32).reshape(n, in_ch, game.HEIGHT, game.WIDTH)
     out = np.array(model._jit_eval(Tensor(padded)).data()).reshape(max_moves, -1)[:n]
   else:
     with Context(TRAINING=0):
-      t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
+      t = Tensor(np.asarray(boards, dtype=np.float32).reshape(n, in_ch, game.HEIGHT, game.WIDTH))
       out = np.array(model(t).data()).reshape(n, -1)
   return out
 
@@ -477,8 +519,9 @@ def make_evaluator(model):
   return ev
 
 def train(game_cls=Connect4):
-  model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, out_dim=2)
-  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, 1, game_cls.HEIGHT, game_cls.WIDTH))))
+  in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
+  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
   ev = make_evaluator(model)
 
@@ -509,7 +552,7 @@ def train(game_cls=Connect4):
   #    takes ~100x longer than one GPU gradient step (`_jit_step`). Retaining
   #    boards in a buffer lets us run multiple fast GPU updates (`updates_per_step`)
   #    per simulated game instead of throwing each game away after one update.
-  X_buf = np.zeros((buffer_cap, 1, game_cls.HEIGHT, game_cls.WIDTH), dtype=np.float32)
+  X_buf = np.zeros((buffer_cap, in_ch, game_cls.HEIGHT, game_cls.WIDTH), dtype=np.float32)
   Y_buf = np.zeros((buffer_cap, 2), dtype=np.float32)
   buf_state = [0, 0]  # [write_ptr, current_size]
 
@@ -549,7 +592,7 @@ def train(game_cls=Connect4):
         ys.append((t_y, 1.0))
     if not xs:
       return
-    x_arr = np.array(xs, dtype=np.float32).reshape(-1, 1, game_cls.HEIGHT, game_cls.WIDTH)
+    x_arr = np.array(xs, dtype=np.float32).reshape(-1, in_ch, game_cls.HEIGHT, game_cls.WIDTH)
     y_arr = np.array(ys, dtype=np.float32).reshape(-1, 2)
     n = len(x_arr)
     w_ptr, sz = buf_state
@@ -624,6 +667,57 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   m1_as_p1_wins, m1_as_p2_wins = 0, 0
   m2_as_p1_wins, m2_as_p2_wins = 0, 0
 
+  if len(game_cls.PLAYERS) > 2:
+    # Multi-player arena (e.g. 4-player Big 2): 2 seats use `model1_path` and
+    # 2 seats use `model2_path`, rotating seats across `n_games` so seat/deal
+    # advantage cancels out. Tracks both win rate and average final penalty score.
+    m1_score_sum, m2_score_sum = 0.0, 0.0
+    for g_idx in range(n_games):
+      m1_seats = {0, 2} if (g_idx % 2 == 0) else {1, 3}
+      game = game_cls()
+      while moves := game.valid_moves():
+        is_m1 = (game.turn in m1_seats)
+        name, model, sims = (name1, m1, sims1) if is_m1 else (name2, m2, sims2)
+        t = []
+        for move in moves:
+          game.make_move(move)
+          t.append(game.normalized_board())
+          game.unwind_move()
+        results = evaluate_boards(model, game, t)
+        if n_games > 1 and len(game.moves) < 4 and rng.random() < eps:
+          move = moves[int(rng.integers(0, len(moves)))]
+        else:
+          max_val = np.max(results)
+          best = [moves[i] for i, r in enumerate(results) if np.isclose(r, max_val, atol=1e-6)]
+          move = best[0] if n_games == 1 else best[int(rng.integers(0, len(best)))]
+        if n_games == 1:
+          print(f"P{game.turn} ({name}) -> {format_move(move)} (score {np.max(results):+.3f})")
+        game.make_move(move)
+        if game.is_over():
+          w = game.check_win()
+          scores = game.final_scores()
+          for p in game.PLAYERS:
+            if p in m1_seats:
+              m1_score_sum += scores[p]
+            else:
+              m2_score_sum += scores[p]
+          if w in m1_seats:
+            m1_wins += 1
+          else:
+            m2_wins += 1
+          if n_games == 1:
+            print(game)
+            print(f"Winner: P{w} ({name1 if w in m1_seats else name2}) | Final scores: {scores}")
+          break
+    m1_avg = m1_score_sum / (2 * n_games)
+    m2_avg = m2_score_sum / (2 * n_games)
+    print(
+      f"Matchup ({n_games} games, 2v2 seats): "
+      f"{name1} wins {m1_wins}/{n_games} ({100*m1_wins/n_games:.1f}%, avg_score={m1_avg:+.3f}), "
+      f"{name2} wins {m2_wins}/{n_games} ({100*m2_wins/n_games:.1f}%, avg_score={m2_avg:+.3f})"
+    )
+    return m1_wins, m2_wins, draws
+
   for g_idx in range(n_games):
     m1_is_p1 = (g_idx % 2 == 0)
     models = {
@@ -689,7 +783,9 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   )
   return m1_wins, m2_wins, draws
 
-def run(model_path: str = CONNECT4_MODEL_PATH, game_cls=Connect4):
+def run(model_path: str = None, game_cls=Connect4):
+  if model_path is None:
+    model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   mcts_sims = int(os.environ.get("C4_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
   if ":mcts" in model_path:
     model_path, _, rest = model_path.partition(":mcts")
@@ -698,9 +794,9 @@ def run(model_path: str = CONNECT4_MODEL_PATH, game_cls=Connect4):
     model_path, _, _ = model_path.partition(":greedy")
     mcts_sims = 0
   model = load_model(model_path)
-  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, 1, game_cls.HEIGHT, game_cls.WIDTH))))
+  in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  BoardGameModel.print_layer_shapes(model, Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   if sys.stdin.isatty():
-    game = game_cls()
     game = simulate_game(
       game_cls,
       evaluator=make_evaluator(model),
@@ -709,40 +805,45 @@ def run(model_path: str = CONNECT4_MODEL_PATH, game_cls=Connect4):
     )
 
     print(game)
-    print(game.check_win())
-    print(game.valid_moves())
-    print(evaluate_boards(model, game, [game.board]))
+    print(f"Winner: {game.check_win()}")
+    if hasattr(game, "final_scores"):
+      print(f"Final scores: {game.final_scores()}")
   else:
-    for _ in range(100):
+    for _ in range(20):
       game = simulate_game(game_cls)
       for x in game.unwind_normalized():
         winner, total_moves, move_idx, move, board = x
         if move_idx > 0:
-          print(board)
-          print(winner, total_moves, move_idx, move)
-          results = model(Tensor(board.astype(np.float32).reshape(1, 1, game.HEIGHT, game.WIDTH)))
+          results = model(Tensor(board.astype(np.float32).reshape(1, in_ch, game.HEIGHT, game.WIDTH)))
           y_value = winner*(move_idx/total_moves)
-          print(np.array(results.data()).reshape(-1), y_value[:1] if isinstance(y_value, tuple) else y_value)
+          print(np.array(results.data()).reshape(-1), y_value)
           print("----------------")
 
 
-
 def main():
-  if len(sys.argv) >= 3 and sys.argv[1] != "train":
-    n_games = int(sys.argv[3]) if len(sys.argv) >= 4 else 100
-    play_models(sys.argv[1], sys.argv[2], n_games=n_games)
+  args = sys.argv[1:]
+  game_cls = Connect4
+  if args and args[0].lower() in GAMES:
+    game_cls = GAMES[args[0].lower()]
+    args = args[1:]
+
+  default_model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
+
+  if len(args) >= 2 and args[0] != "train":
+    n_games = int(args[2]) if len(args) >= 3 else 100
+    play_models(args[0], args[1], n_games=n_games, game_cls=game_cls)
     return
-  if not os.path.exists(CONNECT4_MODEL_PATH):
-    train()
-  if len(sys.argv) > 1 and sys.argv[1] == "train":
-    out_path = sys.argv[2] if len(sys.argv) > 2 else CONNECT4_MODEL_PATH
-    train()
-    if out_path != CONNECT4_MODEL_PATH:
+  if not os.path.exists(default_model_path) and not args:
+    train(game_cls=game_cls)
+  if len(args) >= 1 and args[0] == "train":
+    out_path = args[1] if len(args) >= 2 else default_model_path
+    train(game_cls=game_cls)
+    if out_path != default_model_path:
       import shutil
-      shutil.copyfile(CONNECT4_MODEL_PATH, out_path)
+      shutil.copyfile(default_model_path, out_path)
     return
-  model_arg = sys.argv[1] if len(sys.argv) == 2 else CONNECT4_MODEL_PATH
-  run(model_arg)
+  model_arg = args[0] if len(args) == 1 else default_model_path
+  run(model_arg, game_cls=game_cls)
 
 if __name__ == "__main__":
   main()
