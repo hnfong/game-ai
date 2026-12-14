@@ -3,6 +3,35 @@ import numpy as np
 class Game:
   PLAYERS = [-1, 1]
 
+  # Default training/search hyperparameters (override in Game subclasses based
+  # on branching factor, average game length, and state-space complexity):
+  # - TRAIN_PREWARM_GAMES: number of fast 1-ply tactical/random games generated
+  #   before training starts to seed the replay buffer with broad state coverage.
+  # - TRAIN_BUFFER_CAP: maximum number of board samples retained in the rolling
+  #   replay buffer. Should be large enough to hold both the prewarm games and
+  #   the online self-play games (~(prewarm_games + train_steps * games_per_step)
+  #   * avg_samples_per_game) so early tactical coverage isn't overwritten.
+  # - TRAIN_STEPS: number of outer self-play + gradient update iterations.
+  # - TRAIN_UPDATES_PER_STEP: number of mini-batch gradient steps run on the GPU
+  #   per outer step (higher values increase GPU utilization when CPU simulation
+  #   is expensive, but shouldn't be so high that the net overfits the buffer).
+  # - TRAIN_MCTS_SIMS: leaf evaluation budget per move during training self-play
+  #   (scale roughly with average branching factor, e.g. ~2x branching factor).
+  # - PLAY_MCTS_SIMS: default leaf evaluation budget per move during evaluation
+  #   or interactive play (e.g. ~6-8x branching factor).
+  # - TRAIN_TEMPERATURE: softmax temperature for move selection during training
+  #   self-play to encourage opening/midgame diversity.
+  # - TEMP_DECAY_MOVE: move index after which training temperature is reduced
+  #   so late-game play remains sharp (~20% of max game length).
+  TRAIN_PREWARM_GAMES = 500
+  TRAIN_BUFFER_CAP = 50000
+  TRAIN_STEPS = 600
+  TRAIN_UPDATES_PER_STEP = 4
+  TRAIN_MCTS_SIMS = 16
+  PLAY_MCTS_SIMS = 48
+  TRAIN_TEMPERATURE = 0.25
+  TEMP_DECAY_MOVE = 6
+
   def __init__(self):
     self.board = np.zeros((0, 0))
     self.turn = 1

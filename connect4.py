@@ -7,6 +7,27 @@ class Connect4(Game):
   HEIGHT = 6
   STREAK = 4
 
+  # Connect 4 has branching factor <= 7 and games of length 7..42 (avg ~20 moves,
+  # yielding ~80-100 board samples per game including horizontal symmetries and
+  # 1-ply tactical counterfactuals).
+  # - Small games (e.g. Tic-Tac-Toe, branching <= 9, length <= 9, <5k states):
+  #   use smaller buffer (~10k), fewer prewarm games (~200), and fewer steps (~200).
+  # - Medium games like Connect 4 (branching 7, length <= 42):
+  #   1500 prewarm games (~120k samples) + 600 steps * 3 games/step (~150k samples)
+  #   fits comfortably in a 180k rolling buffer (~30 MB RAM), with 6 GPU updates
+  #   per step (3600 total gradient updates).
+  # - Larger board games (higher branching factor B or longer games L):
+  #   increase TRAIN_MCTS_SIMS / PLAY_MCTS_SIMS proportionally to B, increase
+  #   TEMP_DECAY_MOVE to ~0.2 * L, and scale TRAIN_BUFFER_CAP with L * |symmetries|.
+  TRAIN_PREWARM_GAMES = 1500
+  TRAIN_BUFFER_CAP = 180000
+  TRAIN_STEPS = 600
+  TRAIN_UPDATES_PER_STEP = 6
+  TRAIN_MCTS_SIMS = 16
+  PLAY_MCTS_SIMS = 48
+  TRAIN_TEMPERATURE = 0.25
+  TEMP_DECAY_MOVE = 8
+
   DIRS8 = [tuple(x) for x in np.transpose([np.tile([-1,0,1], 3), np.repeat([-1,0,1], 3)]) if tuple(x) != (0, 0)]
   DIRS4 = (0, 1), (1, 0), (1, 1), (1, -1)
 

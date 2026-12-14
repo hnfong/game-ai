@@ -249,10 +249,9 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         for move in moves:
           game.make_move(move)
           if game.check_win():
-            win = move
+            if win is None:
+              win = move
             game.tactical_samples.append((game.normalized_board(), 1.0))
-            game.unwind_move()
-            break
           elif _dfs_tactical_solve(game, depth=1) == 1:
             game.tactical_samples.append((game.normalized_board(), -1.0))
           game.unwind_move()
@@ -277,7 +276,8 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         move = int(input("Enter move: "))
       else:
         if not ask_for_input and temperature > 0:
-          eff_temp = temperature if len(game.moves) < 8 else temperature * 0.35
+          decay_move = getattr(game, "TEMP_DECAY_MOVE", 8)
+          eff_temp = temperature if len(game.moves) < decay_move else temperature * 0.35
           logits = np.array(results, dtype=np.float64) / eff_temp
           logits -= np.max(logits)
           probs = np.exp(logits)
@@ -371,9 +371,9 @@ def make_evaluator(model):
   ev.eval_with_end = eval_with_end
   return ev
 
-def train():
+def train(game_cls=Connect4):
   model = Connect4Model(out_dim=2)
-  Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, Connect4.HEIGHT, Connect4.WIDTH))))
+  Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, game_cls.HEIGHT, game_cls.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=0.001)
   ev = make_evaluator(model)
 
@@ -386,45 +386,72 @@ def train():
       opt.step()
       return loss
 
-  train_mcts_sims = int(os.environ.get("C4_TRAIN_MCTS_SIMS", "16"))
-  train_temp = float(os.environ.get("C4_TRAIN_TEMP", "0.25"))
+  train_mcts_sims = int(os.environ.get("C4_TRAIN_MCTS_SIMS", str(game_cls.TRAIN_MCTS_SIMS)))
+  train_temp = float(os.environ.get("C4_TRAIN_TEMP", str(game_cls.TRAIN_TEMPERATURE)))
+  buffer_cap = int(os.environ.get("C4_BUFFER_CAP", str(game_cls.TRAIN_BUFFER_CAP)))
+  updates_per_step = int(os.environ.get("C4_UPDATES_PER_STEP", str(game_cls.TRAIN_UPDATES_PER_STEP)))
+  prewarm_games = int(os.environ.get("C4_PREWARM_GAMES", str(game_cls.TRAIN_PREWARM_GAMES)))
+
+  X_buf = np.zeros((buffer_cap, 1, game_cls.HEIGHT, game_cls.WIDTH), dtype=np.float32)
+  Y_buf = np.zeros((buffer_cap, 2), dtype=np.float32)
+  buf_state = [0, 0]  # [write_ptr, current_size]
+
+  def _append_game(game):
+    xs, ys = [], []
+    for x in game.unwind_normalized():
+      winner, total_moves, move_idx, move, board = x
+      if move_idx > 0:
+        closeness = move_idx / total_moves
+        y_value = winner * closeness
+        target = (y_value, closeness)
+        repeat = 5 if total_moves - move_idx <= 1 else 1
+        for _ in range(repeat):
+          for sym_b in game.symmetries(board):
+            xs.append(sym_b)
+            ys.append(target)
+    for t_board, t_y in getattr(game, "tactical_samples", ()):
+      for sym_b in game.symmetries(t_board):
+        xs.append(sym_b)
+        ys.append((t_y, 1.0))
+    if not xs:
+      return
+    x_arr = np.array(xs, dtype=np.float32).reshape(-1, 1, game_cls.HEIGHT, game_cls.WIDTH)
+    y_arr = np.array(ys, dtype=np.float32).reshape(-1, 2)
+    n = len(x_arr)
+    w_ptr, sz = buf_state
+    if w_ptr + n <= buffer_cap:
+      X_buf[w_ptr:w_ptr + n] = x_arr
+      Y_buf[w_ptr:w_ptr + n] = y_arr
+    else:
+      first = buffer_cap - w_ptr
+      X_buf[w_ptr:] = x_arr[:first]
+      Y_buf[w_ptr:] = y_arr[:first]
+      X_buf[:n - first] = x_arr[first:]
+      Y_buf[:n - first] = y_arr[first:]
+    buf_state[0] = (w_ptr + n) % buffer_cap
+    buf_state[1] = min(buffer_cap, sz + n)
+
+  for _ in range(prewarm_games):
+    _append_game(simulate_game(game_cls))
 
   def train_step() -> Tensor:
-    X_train = []
-    Y_train = []
-    for _ in range(10):
-      if np.random.rand() < 0.5:
-        game = simulate_game(
-          Connect4,
-          evaluator=ev,
-          mcts_simulations=train_mcts_sims,
-          temperature=train_temp,
-        )
-      else:
-        game = simulate_game(Connect4)
+    _append_game(simulate_game(
+      game_cls,
+      evaluator=ev,
+      mcts_simulations=train_mcts_sims,
+      temperature=train_temp,
+    ))
+    for _ in range(2):
+      _append_game(simulate_game(game_cls))
 
-      for x in game.unwind_normalized():
-        winner, total_moves, move_idx, move, board = x
-        # if total_moves - move_idx <= 2:
-        if move_idx > 0:
-          closeness = move_idx / total_moves
-          y_value = winner * closeness
-          target = (y_value, closeness)
-          repeat = 5 if total_moves - move_idx <= 1 else 1
-          for _ in range(repeat):
-            for sym_b in game.symmetries(board):
-              X_train.append(sym_b)
-              Y_train.append(target)
-      for t_board, t_y in getattr(game, "tactical_samples", ()):
-        for sym_b in game.symmetries(t_board):
-          X_train.append(sym_b)
-          Y_train.append((t_y, 1.0))
-    idx = np.random.randint(0, len(X_train), size=256)
-    X_batch = np.array([X_train[j] for j in idx], dtype=np.float32).reshape(-1, 1, Connect4.HEIGHT, Connect4.WIDTH)
-    Y_batch = np.array([Y_train[j] for j in idx], dtype=np.float32).reshape(-1, 2)
-    return _jit_step(Tensor(X_batch), Tensor(Y_batch))
+    sz = buf_state[1]
+    loss = None
+    for _ in range(updates_per_step):
+      idx = np.random.randint(0, sz, size=256)
+      loss = _jit_step(Tensor(X_buf[idx]), Tensor(Y_buf[idx]))
+    return loss
 
-  train_steps = int(os.environ.get("C4_TRAIN_STEPS", "2000"))
+  train_steps = int(os.environ.get("C4_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
     loss = train_step()
@@ -444,7 +471,7 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   def _parse_spec(spec: str):
     if ":mcts" in spec:
       base, _, rest = spec.partition(":mcts")
-      sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("C4_MCTS_SIMS", "48"))
+      sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("C4_MCTS_SIMS", str(Connect4.PLAY_MCTS_SIMS)))
       return spec, load_model(base), sims
     return spec, load_model(spec), 0
 
@@ -521,10 +548,10 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   return m1_wins, m2_wins, draws
 
 def run(model_path: str = CONNECT4_MODEL_PATH):
-  mcts_sims = int(os.environ.get("C4_MCTS_SIMS", "48"))
+  mcts_sims = int(os.environ.get("C4_MCTS_SIMS", str(Connect4.PLAY_MCTS_SIMS)))
   if ":mcts" in model_path:
     model_path, _, rest = model_path.partition(":mcts")
-    mcts_sims = int(rest.lstrip("=")) if rest.lstrip("=") else 48
+    mcts_sims = int(rest.lstrip("=")) if rest.lstrip("=") else Connect4.PLAY_MCTS_SIMS
   elif ":greedy" in model_path:
     model_path, _, _ = model_path.partition(":greedy")
     mcts_sims = 0
