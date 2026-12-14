@@ -34,11 +34,17 @@ def move_unicode(move) -> str:
 class NetBig2UI:
   def __init__(self, root: tk.Tk, model_path: str = "big2.model.safetensors"):
     self.root = root
-    self.root.title("Net Big2 (AI Evaluation)")
+    if not os.path.exists(model_path) and os.path.exists(f"{model_path}.model.safetensors"):
+      model_path = f"{model_path}.model.safetensors"
+    elif not os.path.exists(model_path) and os.path.exists(f"{model_path}.safetensors"):
+      model_path = f"{model_path}.safetensors"
+    self.model_path = model_path
+    print(f"Loading Big2 model from: {os.path.abspath(self.model_path)}")
+    self.root.title(f"Net Big2 — Model: {self.model_path}")
     self.root.geometry("820x560")
     self.root.configure(bg="#008800")
 
-    self.model = load_model(model_path, game_cls=Big2)
+    self.model = load_model(self.model_path, game_cls=Big2)
     self.round_num = 0
     self.wins = [0, 0, 0, 0]
     self.dollars = [0, 0, 0, 0]
@@ -135,8 +141,10 @@ class NetBig2UI:
     self.btn_next_round.configure(state=tk.DISABLED)
 
     starter = self.game.turn
+    if self.round_num == 1:
+      self._log(f"Loaded model: {self.model_path}")
     self._log(f"=== Round {self.round_num} (Starter: {PLAYER_NAMES[starter]}) ===")
-    self.status_var.set(f"Round {self.round_num} started — {PLAYER_NAMES[starter]} holds 3♦")
+    self.status_var.set(f"[{self.model_path}] Round {self.round_num} — {PLAYER_NAMES[starter]} holds 3♦")
     self._redraw()
     self._schedule_turn()
 
