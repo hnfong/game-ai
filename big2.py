@@ -348,6 +348,15 @@ class Big2(Game):
   def is_over(self) -> bool:
     return self.check_win() != -1
 
+  def raw_penalties(self) -> dict[int, int]:
+    """Returns each player's raw penalty points at game end (`0` for winner,
+    `cards_left` for `<10` cards, `2 * cards_left` for `10..12`, `39` for `13`)."""
+    penalties = {}
+    for p in range(4):
+      n = len(self.hands[p])
+      penalties[p] = 0 if n == 0 else (39 if n == 13 else (2 * n if n >= 10 else n))
+    return penalties
+
   def final_scores(self) -> dict[int, float]:
     """Returns each player's zero-sum centered final score in `[-1.0, +1.0]`
     at game end:
@@ -358,17 +367,7 @@ class Big2(Game):
       4 scores sum to `0.0` (the winner gets a positive reward `+avg_penalty / 26.0`,
       and players with more cards than average get negative rewards). This keeps
       value targets centered around `0` across `[-1, +1]`, matching 2-player games."""
-    penalties = {}
-    for p in range(4):
-      n = len(self.hands[p])
-      if n == 0:
-        penalties[p] = 0.0
-      elif n == 13:
-        penalties[p] = 39.0
-      elif n >= 10:
-        penalties[p] = 2.0 * n
-      else:
-        penalties[p] = float(n)
+    penalties = self.raw_penalties()
     mean_pen = sum(penalties.values()) / 4.0
     return {p: float(np.clip((mean_pen - penalties[p]) / 20.0, -1.0, 1.0)) for p in range(4)}
 

@@ -776,7 +776,9 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   if len(game_cls.PLAYERS) > 2:
     # Multi-player arena (e.g. 4-player Big 2): 2 seats use `model1_path` and
     # 2 seats use `model2_path`, rotating seats across `n_games` so seat/deal
-    # advantage cancels out. Tracks both win rate and average final penalty score.
+    # advantage cancels out. Tracks accumulated penalty points (lower = better),
+    # net zero-sum score, and rounds won.
+    m1_pen_sum, m2_pen_sum = 0, 0
     m1_score_sum, m2_score_sum = 0.0, 0.0
     for g_idx in range(n_games):
       m1_seats = {0, 2} if (g_idx % 2 == 0) else {1, 3}
@@ -802,10 +804,13 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
         if game.is_over():
           w = game.check_win()
           scores = game.final_scores()
+          pens = game.raw_penalties() if hasattr(game, "raw_penalties") else {p: 0 for p in game.PLAYERS}
           for p in game.PLAYERS:
             if p in m1_seats:
+              m1_pen_sum += pens[p]
               m1_score_sum += scores[p]
             else:
+              m2_pen_sum += pens[p]
               m2_score_sum += scores[p]
           if w in m1_seats:
             m1_wins += 1
@@ -813,16 +818,16 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
             m2_wins += 1
           if n_games == 1:
             print(game)
-            print(f"Winner: P{w} ({name1 if w in m1_seats else name2}) | Final scores: {scores}")
+            print(f"Winner: P{w} ({name1 if w in m1_seats else name2}) | Penalties: {pens}")
           break
-    m1_avg = m1_score_sum / (2 * n_games)
-    m2_avg = m2_score_sum / (2 * n_games)
+    m1_avg_pen = m1_pen_sum / (2 * n_games)
+    m2_avg_pen = m2_pen_sum / (2 * n_games)
     print(
       f"Matchup ({n_games} games, 2v2 seats): "
-      f"{name1} wins {m1_wins}/{n_games} ({100*m1_wins/n_games:.1f}%, avg_score={m1_avg:+.3f}), "
-      f"{name2} wins {m2_wins}/{n_games} ({100*m2_wins/n_games:.1f}%, avg_score={m2_avg:+.3f})"
+      f"{name1} penalty={m1_pen_sum} ({m1_avg_pen:.2f}/seat, wins={m1_wins}/{n_games}), "
+      f"{name2} penalty={m2_pen_sum} ({m2_avg_pen:.2f}/seat, wins={m2_wins}/{n_games})"
     )
-    return m1_wins, m2_wins, draws
+    return m1_pen_sum, m2_pen_sum, draws
 
   for g_idx in range(n_games):
     m1_is_p1 = (g_idx % 2 == 0)
