@@ -46,6 +46,7 @@ class NetBig2UI:
     self.game: Big2 = None
     self.selected_cards: set[int] = set()
     self.last_action_per_seat = [None, None, None, None]  # Move or "PASS" or None
+    self.reveal_ai_hands = False
     self._ai_after_id = None
 
     self._build_layout()
@@ -72,6 +73,11 @@ class NetBig2UI:
       self.root, text="Next\nRound", width=6, height=2, command=self.start_new_round, state=tk.DISABLED
     )
     self.btn_next_round.place(x=505, y=305)
+
+    self.btn_reveal = tk.Button(
+      self.root, text="Reveal\nAI", width=6, height=2, command=self._toggle_reveal_ai
+    )
+    self.btn_reveal.place(x=505, y=360)
 
     self.btn_clear_log = tk.Button(
       self.root, text="Empty log box", width=14, command=self._clear_log
@@ -110,6 +116,11 @@ class NetBig2UI:
     self.log_box.configure(state=tk.NORMAL)
     self.log_box.delete("1.0", tk.END)
     self.log_box.configure(state=tk.DISABLED)
+
+  def _toggle_reveal_ai(self):
+    self.reveal_ai_hands = not self.reveal_ai_hands
+    self.btn_reveal.configure(text="Hide\nAI" if self.reveal_ai_hands else "Reveal\nAI")
+    self._redraw()
 
   def start_new_round(self):
     if self._ai_after_id is not None:
@@ -333,12 +344,12 @@ class NetBig2UI:
         x_pos, 42, text=f"W: {self.wins[seat]}\n$: {self.dollars[seat]}\nCards: {len(self.game.hands[seat])}",
         fill="white", font=("Helvetica", 10), anchor=tk.NW
       )
-      # Draw face-down card backs (or reveal on game over)
+      # Draw face-down card backs (or reveal if game over or `reveal_ai_hands` is toggled)
       hand = self.game.hands[seat]
       bx0 = x_pos + 58
       for idx, c in enumerate(hand):
-        if self.game.is_over():
-          self._draw_card(bx0 + idx * 14, 32, c, w=36, h=56)
+        if self.game.is_over() or self.reveal_ai_hands:
+          self._draw_card(bx0 + idx * 16, 32, c, w=38, h=58)
         else:
           self._draw_card_back(bx0 + idx * 12, 32, w=30, h=54)
 
