@@ -378,8 +378,9 @@ class Big2(Game):
     - `ch 1`: Unseen cards (`1.0` for cards held by the 3 opponents).
     - `ch 2`: Current combination on the table to beat (`1.0` for active cards;
       all `0.0`s if trick cleared).
-    - `ch 3..6`: Thermometer hand-count planes for `Me`, `Next`, `Across`, `Prev`
-      (`cols 0..count-1` set to `1.0`).
+    - `ch 3..6`: Hand-count planes for `Me`, `Next`, `Across`, `Prev`, broadcast
+      across ALL 13 columns so every local rank convolution (`cols 0..12`) can
+      directly see opponent card counts at the same column as high cards (`J..2`).
     - `ch 7..214` (`208` channels = `52 * 4` turns in reverse chronological order):
       `hist[0]` is `Me`'s move just made, `hist[1]` is `Prev`, `hist[2]` is `Across`,
       `hist[3]` is `Next`, etc."""
@@ -400,12 +401,35 @@ class Big2(Game):
       for c in self.last_play[0]:
         obs[2, c % 4, c // 4] = 1.0
 
-    # ch 3..6: Hand counts for Me, Next, Across, Prev (thermometer encoding along columns 0..12)
+    # ch 3..6: Hand counts for Me, Next, Across, Prev.
+    # Why broadcast across ALL 13 columns instead of a left-to-right thermometer
+    # (`cols 0..cnt-1`)?
+    # - Earlier we tried a thermometer along columns `0..12`, where `cnt == 1`
+    #   only lit up column 0 (Rank 3) and left columns 1..12 all zero.
+    # - However, our 3 Conv2d layers only have a 5-column horizontal receptive
+    #   field! So the conv filters inspecting high cards (`J, Q, K, A, 2` at
+    #   columns 8..12) could NOT see column 0 (`cnt == 1`) at all, and kept
+    #   applying the default midgame rule ("play low cards like 6s first, save
+    #   high cards like Aces in hand") even when an opponent had 1 card left!
+    # - By broadcasting across all 13 columns and using the 4 rows (which Layer 1's
+    #   `(4, 2)` kernel reads all at once at every column):
+    #     Row 0: `cnt / 13.0` (continuous normalized hand size)
+    #     Row 1: `1.0` if `cnt == 1` else `0.0` (1-card emergency alarm)
+    #     Row 2: `1.0` if `cnt == 2` else `0.0` (2-card pair alarm)
+    #     Row 3: `1.0` if `cnt <= 5` else `0.0` (5-card / endgame alarm)
+    #   every conv filter at every rank (including `J..2` at cols 8..12) sees
+    #   both the continuous count and exact tactical alarms right in Layer 1.
     for offset in range(4):
       seat = (player + offset) % 4
       cnt = len(self.hands[seat])
-      if cnt > 0:
-        obs[3 + offset, :, :cnt] = 1.0
+      ch = 3 + offset
+      obs[ch, 0, :] = cnt / 13.0
+      if cnt == 1:
+        obs[ch, 1, :] = 1.0
+      if cnt == 2:
+        obs[ch, 2, :] = 1.0
+      if 0 < cnt <= 5:
+        obs[ch, 3, :] = 1.0
 
     # ch 7..214: Turn-by-turn history in reverse chronological order (most recent first)
     n_hist = len(self._hist_planes)
