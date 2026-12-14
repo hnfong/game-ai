@@ -98,8 +98,8 @@ class Big2(Game):
   MODEL_PATH = "big2.model.safetensors"
 
   TRAIN_PREWARM_GAMES = 400
-  TRAIN_BUFFER_CAP = 60000
-  TRAIN_STEPS = 400
+  TRAIN_BUFFER_CAP = 120000
+  TRAIN_STEPS = 1600
   TRAIN_UPDATES_PER_STEP = 6
   TRAIN_MCTS_SIMS = 0   # 1-ply greedy (multi-player MCTS is in TODO.md)
   PLAY_MCTS_SIMS = 0    # 1-ply greedy

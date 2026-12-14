@@ -355,34 +355,28 @@ def _select_playout_move(game, moves, evaluator=None, mcts_simulations: int = 0,
 
 
 def _record_current_endgame_branch(game, branch_depth: int, out_samples: list):
-  """Records `(obs_from_mover_pov, y_value, closeness)` for the `branch_depth`
-  moves along a finished endgame branch (unwinding and then re-applying them so
-  caller's stack position is preserved)."""
+  """Records `(obs_from_mover_pov, y_value, closeness)` ONLY for the branch
+  decision move (`depth 1`, at the top of the branch) after the branch has
+  finished to game end, so long non-winning rollouts don't flood the buffer."""
   total_moves = len(game.moves)
   if hasattr(game, "final_scores"):
     scores = game.final_scores()
-    replayed = []
-    for _ in range(branch_depth):
-      move_idx = len(game.moves)
-      mover = (game.turn - 1) % len(game.PLAYERS)
-      obs = game.observe(player=mover)
-      mv = game.unwind_move()
-      replayed.append(mv)
-      closeness = move_idx / total_moves
-      out_samples.append((obs, scores[mover] * closeness, closeness))
+    replayed = [game.unwind_move() for _ in range(branch_depth - 1)]
+    move_idx = len(game.moves)
+    mover = (game.turn - 1) % len(game.PLAYERS)
+    obs = game.observe(player=mover)
+    closeness = move_idx / total_moves
+    out_samples.append((obs, scores[mover] * closeness, closeness))
     for mv in reversed(replayed):
       game.make_move(mv)
   else:
     winner = game.check_win()
-    replayed = []
-    for _ in range(branch_depth):
-      move_idx = len(game.moves)
-      obs = game.normalized_board()
-      mv = game.unwind_move()
-      replayed.append(mv)
-      norm_w = winner if move_idx % 2 == 1 else -winner
-      closeness = move_idx / total_moves
-      out_samples.append((obs, norm_w * closeness, closeness))
+    replayed = [game.unwind_move() for _ in range(branch_depth - 1)]
+    move_idx = len(game.moves)
+    obs = game.normalized_board()
+    norm_w = winner if move_idx % 2 == 1 else -winner
+    closeness = move_idx / total_moves
+    out_samples.append((obs, norm_w * closeness, closeness))
     for mv in reversed(replayed):
       game.make_move(mv)
 
@@ -735,7 +729,7 @@ def train(game_cls=Connect4):
       evaluator=ev,
       mcts_simulations=train_mcts_sims,
       temperature=train_temp,
-      endgame_rewind_depth=rewind_depth,
+      endgame_rewind_depth=0,
     ))
     for _ in range(2):
       _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
