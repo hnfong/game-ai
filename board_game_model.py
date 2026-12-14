@@ -298,6 +298,7 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
         # 1-move win (-1.0) into `tactical_samples` so the neural net can learn
         # 1-ply tactics from all candidate branches, not just the 1 chosen move.
         win = None
+        safe_moves = []
         for move in moves:
           game.make_move(move)
           if game.check_win():
@@ -306,8 +307,15 @@ def simulate_game(games_cls, evaluator=None, ask_for_input=False, mcts_simulatio
             game.tactical_samples.append((game.normalized_board(), 1.0))
           elif _dfs_tactical_solve(game, depth=1) == 1:
             game.tactical_samples.append((game.normalized_board(), -1.0))
+          else:
+            safe_moves.append(move)
           game.unwind_move()
-        move = np.random.choice(moves) if win is None else win
+        if win is not None:
+          move = win
+        elif safe_moves and np.random.rand() < 0.7:
+          move = np.random.choice(safe_moves)
+        else:
+          move = np.random.choice(moves)
     else:
       if mcts_simulations > 0:
         results = mcts_evaluate_moves(game, evaluator=evaluator, n_simulations=mcts_simulations)
@@ -460,7 +468,7 @@ def make_evaluator(model):
 def train(game_cls=Connect4):
   model = Connect4Model(out_dim=2)
   Connect4Model.print_layer_shapes(model, Tensor(np.zeros((1, 1, game_cls.HEIGHT, game_cls.WIDTH))))
-  opt = nn.optim.Adam(nn.state.get_parameters(model), lr=0.001)
+  opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
   ev = make_evaluator(model)
 
   @TinyJit
