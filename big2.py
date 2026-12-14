@@ -360,18 +360,18 @@ class Big2(Game):
     return penalties
 
   def final_scores(self) -> dict[int, float]:
-    """Returns each player's zero-sum centered final score in `[-1.0, +1.0]`
-    at game end:
-    - First, each player's raw penalty is `0` for the winner (`0` cards left),
-      `cards_left` for `<10` cards, `2 * cards_left` for `10..12` cards, and
-      `3 * 13 = 39` for all 13 cards left.
-    - Then we subtract the table average penalty across the 4 players so the
-      4 scores sum to `0.0` (the winner gets a positive reward `+avg_penalty / 26.0`,
-      and players with more cards than average get negative rewards). This keeps
-      value targets centered around `0` across `[-1, +1]`, matching 2-player games."""
+    """Returns each player's true zero-sum Big 2 score (scaled by `/ 39.0`):
+    - Each of the 3 losers gets `-penalties[p] / 39.0` (strictly negative).
+    - The winner (`0` cards left) collects the sum of all 3 losers' penalties:
+      `+sum(penalties.values()) / 39.0` (strictly positive).
+    - The 4 players' scores sum to `0.0`, and ONLY winning the hand yields a
+      positive reward."""
     penalties = self.raw_penalties()
-    mean_pen = sum(penalties.values()) / 4.0
-    return {p: float(np.clip((mean_pen - penalties[p]) / 20.0, -1.0, 1.0)) for p in range(4)}
+    total_pen = float(sum(penalties.values()))
+    return {
+      p: (total_pen / 39.0 if penalties[p] == 0 else -float(penalties[p]) / 39.0)
+      for p in range(4)
+    }
 
   def observe(self, player=None) -> np.ndarray:
     """Constructs the `(215, 4, 13)` observation tensor from `player`'s POV
