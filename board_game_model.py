@@ -170,8 +170,9 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
   else:
     remaining_sims = n_simulations
 
+  eval_budget = max(0, n_simulations - len(root_moves)) if evaluator is not None else n_simulations
   for _ in range(remaining_sims):
-    if root.proven is not None:
+    if root.proven is not None or eval_budget <= 0:
       break
     node = root
     depth = 0
@@ -187,6 +188,7 @@ def mcts_evaluate_moves(game, evaluator=None, n_simulations: int = 64, c_puct: f
     if not node.is_terminal and node.untried_moves:
       if evaluator is not None:
         _expand_node_with_dfs(game, node, evaluator)
+        eval_budget -= len(node.children)
         best_ch = max(node.children.values(), key=lambda ch: ch.mean_value())
         v = -best_ch.mean_value()  # value for `node.player_just_moved`
       else:
@@ -335,16 +337,20 @@ def load_model(path: str) -> Connect4Model:
   return model
 
 def _raw_evaluate_boards(model, game, boards):
-  if not hasattr(model, "_jit_eval"):
-    model._jit_eval = TinyJit(lambda x: model(x))
   n = len(boards)
   if n <= 7:
+    if not hasattr(model, "_jit_eval"):
+      def _eval_fn(x: Tensor) -> Tensor:
+        with Context(TRAINING=0):
+          return model(x)
+      model._jit_eval = TinyJit(_eval_fn)
     padded = np.zeros((7, 1, game.HEIGHT, game.WIDTH), dtype=np.float32)
     padded[:n, 0] = boards
     out = np.array(model._jit_eval(Tensor(padded)).data()).reshape(7, -1)[:n]
   else:
-    t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
-    out = np.array(model(t).data()).reshape(n, -1)
+    with Context(TRAINING=0):
+      t = Tensor(np.array(boards).reshape(-1, 1, game.HEIGHT, game.WIDTH).astype(np.float32))
+      out = np.array(model(t).data()).reshape(n, -1)
   return out
 
 def evaluate_boards(model, game, boards):
