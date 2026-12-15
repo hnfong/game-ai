@@ -712,7 +712,7 @@ def make_evaluator(model):
   ev.eval_with_end = eval_with_end
   return ev
 
-def train(game_cls=Connect4, out_path: str = None):
+def train(game_cls=Connect4, out_path: str = None, resume_from: str = None):
   game_in_ch = getattr(game_cls, "IN_CHANNELS", 1)
   in_ch = int(os.environ.get("GMAI_IN_CHANNELS", str(game_in_ch)))
   if hasattr(game_cls, "make_model"):
@@ -722,6 +722,25 @@ def train(game_cls=Connect4, out_path: str = None):
       model = game_cls.make_model()
   else:
     model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
+
+  model_path = out_path if out_path is not None else getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
+  resume_spec = resume_from or os.environ.get("GMAI_RESUME", "")
+  if resume_spec:
+    res_path = model_path if resume_spec.lower() in ("1", "true", "yes") else resume_spec
+    if not os.path.exists(res_path) and os.path.exists(f"{res_path}.model.safetensors"):
+      res_path = f"{res_path}.model.safetensors"
+    elif not os.path.exists(res_path) and os.path.exists(f"{res_path}.safetensors"):
+      res_path = f"{res_path}.safetensors"
+    sd = safe_load(res_path)
+    ckpt_in_ch = sd["layers.0.weight"].shape[1]
+    if ckpt_in_ch != in_ch and ckpt_in_ch < in_ch:
+      w0_old = sd["layers.0.weight"].numpy()
+      w0_new = np.zeros((w0_old.shape[0], in_ch, w0_old.shape[2], w0_old.shape[3]), dtype=np.float32)
+      w0_new[:, :ckpt_in_ch] = w0_old
+      sd["layers.0.weight"] = Tensor(w0_new)
+    load_state_dict(model, sd)
+    print(f"Resumed weights from {res_path} (checkpoint in_channels={ckpt_in_ch} -> model in_channels={in_ch})")
+
   model.print_layer_shapes(Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
   ev = make_evaluator(model)
@@ -821,10 +840,22 @@ def train(game_cls=Connect4, out_path: str = None):
 
   # Pre-warm the replay buffer before step 0 so early mini-batches are drawn
   # from a diverse pool of thousands of boards rather than overfitting to the
-  # first 1-2 games (at step 0 the model weights are random anyway, so fast
-  # non-model playouts give broad initial coverage in ~1-2 seconds).
-  for _ in range(prewarm_games):
-    _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
+  # first 1-2 games. When resuming from a checkpoint (`resume_spec`), mix
+  # model self-play into the prewarm pool so the resumed weights aren't
+  # initially trained on 100% random playouts.
+  if resume_spec and train_mcts_sims <= 0 and parallel_selfplay > 1:
+    n_batches = max(1, prewarm_games // (2 * parallel_selfplay))
+    for _ in range(n_batches):
+      for g in simulate_games_batched_1ply(
+        game_cls, parallel_selfplay, model,
+        temperature=train_temp, endgame_rewind_depth=rewind_depth,
+      ):
+        _append_game(g)
+      for _ in range(parallel_selfplay):
+        _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
+  else:
+    for _ in range(prewarm_games):
+      _append_game(simulate_game(game_cls, endgame_rewind_depth=rewind_depth))
 
   def train_step() -> Tensor:
     # Mix online self-play (batched across `parallel_selfplay` games when
@@ -857,7 +888,6 @@ def train(game_cls=Connect4, out_path: str = None):
     return loss
 
   train_steps = int(os.environ.get("GMAI_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
-  model_path = out_path if out_path is not None else getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
     loss = train_step()
@@ -1070,7 +1100,8 @@ def main():
     train(game_cls=game_cls, out_path=default_model_path)
   if len(args) >= 1 and args[0] == "train":
     out_path = args[1] if len(args) >= 2 else default_model_path
-    train(game_cls=game_cls, out_path=out_path)
+    resume_arg = args[2] if len(args) >= 3 else None
+    train(game_cls=game_cls, out_path=out_path, resume_from=resume_arg)
     return
   model_arg = args[0] if len(args) == 1 else default_model_path
   run(model_arg, game_cls=game_cls)
