@@ -1,5 +1,15 @@
 # game-ai
 
+## Human comment
+
+This is another mostly vibe-coded thing.
+
+Mainly for me to explore and try out MCTS/CNN game AIs.
+
+I do not assume moral responsibility for anything in this repo.
+
+## Below are AI generated.
+
 A lightweight, hackable game-AI framework built with [tinygrad](https://github.com/tinygrad/tinygrad/) and NumPy.
 
 The core design goal is **strict separation between game rules and AI scaffolding**:
