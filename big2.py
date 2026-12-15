@@ -109,6 +109,7 @@ class Big2(Game):
   TRAIN_TEMPERATURE = 0.20
   TEMP_DECAY_MOVE = 16
   ENDGAME_REWIND_DEPTH = 1
+  DISCOUNT_BY_CLOSENESS = False
 
   def __init__(self, seed=None):
     super().__init__()

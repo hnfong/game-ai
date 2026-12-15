@@ -33,6 +33,7 @@ class Game:
   TEMP_DECAY_MOVE = 6
   MAX_MOVES = 9
   ENDGAME_REWIND_DEPTH = 1  # K plies to rewind & exhaustively branch at game end during training
+  DISCOUNT_BY_CLOSENESS = True  # Whether to scale trajectory value targets by `move_idx / total_moves`
   TRAIN_BATCH_SIZE = 512
   TRAIN_PARALLEL_SELFPLAY = 4
 
