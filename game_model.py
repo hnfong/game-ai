@@ -366,7 +366,7 @@ def _record_current_endgame_branch(game, branch_depth: int, out_samples: list):
     mover = (game.turn - 1) % len(game.PLAYERS)
     obs = game.observe(player=mover)
     closeness = move_idx / total_moves
-    discount = closeness if getattr(game, "DISCOUNT_BY_CLOSENESS", True) else 1.0
+    discount = game.closeness_factor(move_idx, total_moves)
     out_samples.append((obs, scores[mover] * discount, closeness))
     for mv in reversed(replayed):
       game.make_move(mv)
@@ -377,7 +377,7 @@ def _record_current_endgame_branch(game, branch_depth: int, out_samples: list):
     obs = game.normalized_board()
     norm_w = winner if move_idx % 2 == 1 else -winner
     closeness = move_idx / total_moves
-    discount = closeness if getattr(game, "DISCOUNT_BY_CLOSENESS", True) else 1.0
+    discount = game.closeness_factor(move_idx, total_moves)
     out_samples.append((obs, norm_w * discount, closeness))
     for mv in reversed(replayed):
       game.make_move(mv)
@@ -777,7 +777,7 @@ def train(game_cls=Connect4, out_path: str = None):
       winner, total_moves, move_idx, move, board = x
       if move_idx > 0:
         closeness = move_idx / total_moves
-        discount = closeness if getattr(game, "DISCOUNT_BY_CLOSENESS", True) else 1.0
+        discount = game.closeness_factor(move_idx, total_moves)
         y_value = winner * discount
         target = (y_value, closeness)
         # Oversample the last 2 plies (`total_moves - move_idx <= 1`):
@@ -1047,8 +1047,7 @@ def run(model_path: str = None, game_cls=Connect4):
         if move_idx > 0:
           b_slice = board[:in_ch] if in_ch < game_in_ch else board
           results = model(Tensor(b_slice.astype(np.float32).reshape(1, in_ch, game.HEIGHT, game.WIDTH)))
-          closeness = move_idx / total_moves
-          discount = closeness if getattr(game, "DISCOUNT_BY_CLOSENESS", True) else 1.0
+          discount = game.closeness_factor(move_idx, total_moves)
           y_value = winner * discount
           print(np.array(results.data()).reshape(-1), y_value)
           print("----------------")

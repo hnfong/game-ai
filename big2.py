@@ -109,7 +109,6 @@ class Big2(Game):
   TRAIN_TEMPERATURE = 0.20
   TEMP_DECAY_MOVE = 16
   ENDGAME_REWIND_DEPTH = 1
-  DISCOUNT_BY_CLOSENESS = False
 
   def __init__(self, seed=None):
     super().__init__()
@@ -485,6 +484,9 @@ class Big2(Game):
         obs[219] = obs[2]
 
     return obs
+
+  def closeness_factor(self, idx: int, total_moves: int) -> float:
+    return 0.25 + 0.75 * (idx / total_moves)
 
   def normalized_board(self):
     return self.observe(player=(self.turn - 1) % 4)
