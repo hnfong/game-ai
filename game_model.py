@@ -893,9 +893,9 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   if len(game_cls.PLAYERS) > 2:
     # Multi-player arena (e.g. 4-player Big 2): 2 seats use `model1_path` and
     # 2 seats use `model2_path`, rotating seats across `n_games` so seat/deal
-    # advantage cancels out. Tracks accumulated penalty points (lower = better),
-    # net zero-sum score, and rounds won.
-    m1_pen_sum, m2_pen_sum = 0, 0
+    # advantage cancels out. Tracks true zero-sum net `$:` (`+$total_pen` for
+    # the winner, `-$pen[p]` for each loser, so `m1_dollars + m2_dollars == 0`).
+    m1_dollars, m2_dollars = 0, 0
     m1_score_sum, m2_score_sum = 0.0, 0.0
     for g_idx in range(n_games):
       m1_seats = {0, 2} if (g_idx % 2 == 0) else {1, 3}
@@ -922,12 +922,14 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
           w = game.check_win()
           scores = game.final_scores()
           pens = game.raw_penalties() if hasattr(game, "raw_penalties") else {p: 0 for p in game.PLAYERS}
+          total_pen = sum(pens.values())
           for p in game.PLAYERS:
+            delta = total_pen if p == w else -pens[p]
             if p in m1_seats:
-              m1_pen_sum += pens[p]
+              m1_dollars += delta
               m1_score_sum += scores[p]
             else:
-              m2_pen_sum += pens[p]
+              m2_dollars += delta
               m2_score_sum += scores[p]
           if w in m1_seats:
             m1_wins += 1
@@ -937,14 +939,14 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
             print(game)
             print(f"Winner: P{w} ({name1 if w in m1_seats else name2}) | Penalties: {pens}")
           break
-    m1_avg_pen = m1_pen_sum / (2 * n_games)
-    m2_avg_pen = m2_pen_sum / (2 * n_games)
+    m1_avg_d = m1_dollars / (2 * n_games)
+    m2_avg_d = m2_dollars / (2 * n_games)
     print(
       f"Matchup ({n_games} games, 2v2 seats): "
-      f"{name1} penalty={m1_pen_sum} ({m1_avg_pen:.2f}/seat, wins={m1_wins}/{n_games}), "
-      f"{name2} penalty={m2_pen_sum} ({m2_avg_pen:.2f}/seat, wins={m2_wins}/{n_games})"
+      f"{name1} $: {m1_dollars:+d} ({m1_avg_d:+.2f}/seat, wins={m1_wins}/{n_games}), "
+      f"{name2} $: {m2_dollars:+d} ({m2_avg_d:+.2f}/seat, wins={m2_wins}/{n_games})"
     )
-    return m1_pen_sum, m2_pen_sum, draws
+    return m1_dollars, m2_dollars, draws
 
   for g_idx in range(n_games):
     m1_is_p1 = (g_idx % 2 == 0)
