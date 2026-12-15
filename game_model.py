@@ -538,7 +538,8 @@ def simulate_games_batched_1ply(games_cls, n_games: int, model, temperature: flo
   GPU calls (~7x faster than simulating 1 game at a time)."""
   if n_games <= 1:
     return [simulate_game(games_cls, evaluator=make_evaluator(model), mcts_simulations=0, temperature=temperature, endgame_rewind_depth=endgame_rewind_depth)]
-  in_ch = getattr(games_cls, "IN_CHANNELS", 1)
+  game_in_ch = getattr(games_cls, "IN_CHANNELS", 1)
+  in_ch = getattr(model, "in_channels", game_in_ch)
   batch_cap = 128
   if not hasattr(model, "_jit_eval_128"):
     def _eval_128(x: Tensor) -> Tensor:
@@ -571,7 +572,8 @@ def simulate_games_batched_1ply(games_cls, n_games: int, model, temperature: flo
         start = count
         for mv in moves:
           g.make_move(mv)
-          buf[count] = g.normalized_board()
+          obs = g.normalized_board()
+          buf[count] = obs[:in_ch] if in_ch < game_in_ch else obs
           g.unwind_move()
           count += 1
         slices.append((g, moves, start, count))
@@ -669,8 +671,12 @@ def _raw_evaluate_boards(model, game, boards):
   # `Context(TRAINING=0)` ensures `BatchNorm2d` uses running statistics rather
   # than normalizing across the padded batch during self-play inside `train()`.
   n = len(boards)
-  in_ch = getattr(game, "IN_CHANNELS", 1)
+  game_in_ch = getattr(game, "IN_CHANNELS", 1)
+  in_ch = getattr(model, "in_channels", game_in_ch)
   max_moves = getattr(game, "MAX_MOVES", game.HEIGHT * game.WIDTH)
+  arr = np.asarray(boards, dtype=np.float32).reshape(n, game_in_ch, game.HEIGHT, game.WIDTH)
+  if in_ch < game_in_ch:
+    arr = arr[:, :in_ch, :, :]
   if n <= max_moves:
     if not hasattr(model, "_jit_eval"):
       def _eval_fn(x: Tensor) -> Tensor:
@@ -678,11 +684,11 @@ def _raw_evaluate_boards(model, game, boards):
           return model(x)
       model._jit_eval = TinyJit(_eval_fn)
     padded = np.zeros((max_moves, in_ch, game.HEIGHT, game.WIDTH), dtype=np.float32)
-    padded[:n] = np.asarray(boards, dtype=np.float32).reshape(n, in_ch, game.HEIGHT, game.WIDTH)
+    padded[:n] = arr
     out = np.array(model._jit_eval(Tensor(padded)).data()).reshape(max_moves, -1)[:n]
   else:
     with Context(TRAINING=0):
-      t = Tensor(np.asarray(boards, dtype=np.float32).reshape(n, in_ch, game.HEIGHT, game.WIDTH))
+      t = Tensor(arr)
       out = np.array(model(t).data()).reshape(n, -1)
   return out
 
@@ -704,9 +710,16 @@ def make_evaluator(model):
   ev.eval_with_end = eval_with_end
   return ev
 
-def train(game_cls=Connect4):
-  in_ch = getattr(game_cls, "IN_CHANNELS", 1)
-  model = game_cls.make_model() if hasattr(game_cls, "make_model") else BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
+def train(game_cls=Connect4, out_path: str = None):
+  game_in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  in_ch = int(os.environ.get("C4_IN_CHANNELS", str(game_in_ch)))
+  if hasattr(game_cls, "make_model"):
+    try:
+      model = game_cls.make_model(in_channels=in_ch)
+    except TypeError:
+      model = game_cls.make_model()
+  else:
+    model = BoardGameModel(height=game_cls.HEIGHT, width=game_cls.WIDTH, in_channels=in_ch, out_dim=2)
   model.print_layer_shapes(Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   opt = nn.optim.Adam(nn.state.get_parameters(model), lr=2e-3)
   ev = make_evaluator(model)
@@ -785,7 +798,9 @@ def train(game_cls=Connect4):
         ys.append((e_y, e_close))
     if not xs:
       return
-    x_arr = np.array(xs, dtype=np.float32).reshape(-1, in_ch, game_cls.HEIGHT, game_cls.WIDTH)
+    x_arr = np.array(xs, dtype=np.float32).reshape(-1, game_in_ch, game_cls.HEIGHT, game_cls.WIDTH)
+    if in_ch < game_in_ch:
+      x_arr = x_arr[:, :in_ch, :, :]
     y_arr = np.array(ys, dtype=np.float32).reshape(-1, 2)
     n = len(x_arr)
     w_ptr, sz = buf_state
@@ -839,7 +854,7 @@ def train(game_cls=Connect4):
     return loss
 
   train_steps = int(os.environ.get("C4_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
-  model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
+  model_path = out_path if out_path is not None else getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
     loss = train_step()
@@ -1004,7 +1019,8 @@ def run(model_path: str = None, game_cls=Connect4):
     model_path, _, _ = model_path.partition(":greedy")
     mcts_sims = 0
   model = load_model(model_path, game_cls=game_cls)
-  in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  game_in_ch = getattr(game_cls, "IN_CHANNELS", 1)
+  in_ch = getattr(model, "in_channels", game_in_ch)
   model.print_layer_shapes(Tensor(np.zeros((1, in_ch, game_cls.HEIGHT, game_cls.WIDTH))))
   if sys.stdin.isatty():
     game = simulate_game(
@@ -1024,7 +1040,8 @@ def run(model_path: str = None, game_cls=Connect4):
       for x in game.unwind_normalized():
         winner, total_moves, move_idx, move, board = x
         if move_idx > 0:
-          results = model(Tensor(board.astype(np.float32).reshape(1, in_ch, game.HEIGHT, game.WIDTH)))
+          b_slice = board[:in_ch] if in_ch < game_in_ch else board
+          results = model(Tensor(b_slice.astype(np.float32).reshape(1, in_ch, game.HEIGHT, game.WIDTH)))
           y_value = winner*(move_idx/total_moves)
           print(np.array(results.data()).reshape(-1), y_value)
           print("----------------")
@@ -1044,13 +1061,10 @@ def main():
     play_models(args[0], args[1], n_games=n_games, game_cls=game_cls)
     return
   if not os.path.exists(default_model_path) and not args:
-    train(game_cls=game_cls)
+    train(game_cls=game_cls, out_path=default_model_path)
   if len(args) >= 1 and args[0] == "train":
     out_path = args[1] if len(args) >= 2 else default_model_path
-    train(game_cls=game_cls)
-    if out_path != default_model_path:
-      import shutil
-      shutil.copyfile(default_model_path, out_path)
+    train(game_cls=game_cls, out_path=out_path)
     return
   model_arg = args[0] if len(args) == 1 else default_model_path
   run(model_arg, game_cls=game_cls)

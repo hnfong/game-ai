@@ -53,7 +53,8 @@ def export_wasm(model_path: str = "big2.model.safetensors", out_dir: str = "web"
       return model(x).realize()
 
   # Warm up JIT to capture the linear schedule and generated C kernels
-  test_in = np.random.randn(1, Big2.IN_CHANNELS, Big2.HEIGHT, Big2.WIDTH).astype(np.float32)
+  in_ch = getattr(model, "in_channels", Big2.IN_CHANNELS)
+  test_in = np.random.randn(1, in_ch, Big2.HEIGHT, Big2.WIDTH).astype(np.float32)
   for _ in range(2):
     ref_out = run_net(Tensor(test_in)).numpy()
 
@@ -118,8 +119,9 @@ def export_wasm(model_path: str = "big2.model.safetensors", out_dir: str = "web"
     c_lines.append(f"static const float {name}[{len(arr)}] = {{{vals_s}}};")
 
   k0, k1, k2, k3, k4 = kernel_names
+  input_len = max(in_ch, Big2.IN_CHANNELS) * Big2.HEIGHT * Big2.WIDTH
   c_lines.append(f"""
-static float input_obs[11180];
+static float input_obs[{input_len}];
 static float buf_a[576];
 static float buf_b[640];
 static float buf_c[64];

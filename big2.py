@@ -93,7 +93,8 @@ class Big2(Game):
   HEIGHT = 4
   WIDTH = 13
   HIST_TURNS = 52 * 4  # 208 turn-history channels (strict mathematical worst case)
-  IN_CHANNELS = 7 + HIST_TURNS  # 215 channels of (4, 13)
+  LEGACY_IN_CHANNELS = 7 + HIST_TURNS  # 215 channels (ch 0..214, backward-compatible prefix)
+  IN_CHANNELS = LEGACY_IN_CHANNELS + 5  # 220 channels (adds ch 215..219 tactical summary planes)
   MAX_MOVES = 32
   MODEL_PATH = "big2.model.safetensors"
 
@@ -374,8 +375,10 @@ class Big2(Game):
     }
 
   def observe(self, player=None) -> np.ndarray:
-    """Constructs the `(215, 4, 13)` observation tensor from `player`'s POV
-    (defaults to `(self.turn - 1) % 4`, the player who just made a move):
+    """Constructs the `(220, 4, 13)` observation tensor from `player`'s POV
+    (defaults to `(self.turn - 1) % 4`, the player who just made a move).
+    The first 215 channels (`ch 0..214`) match the original 215-channel layout
+    so older 215-channel checkpoints can be evaluated by slicing `obs[:215]`:
     - `ch 0`: `Me`'s remaining hand (`1.0` at `(suit, rank)` held).
     - `ch 1`: Unseen cards (`1.0` for cards held by the 3 opponents).
     - `ch 2`: Current combination on the table to beat (`1.0` for active cards;
@@ -385,7 +388,15 @@ class Big2(Game):
       directly see opponent card counts at the same column as high cards (`J..2`).
     - `ch 7..214` (`208` channels = `52 * 4` turns in reverse chronological order):
       `hist[0]` is `Me`'s move just made, `hist[1]` is `Prev`, `hist[2]` is `Across`,
-      `hist[3]` is `Next`, etc."""
+      `hist[3]` is `Next`, etc.
+    - `ch 215`: Largest card yet to be played (`my_hand U unseen`) — single `1.0`.
+    - `ch 216`: Largest unseen card held by opponents (`unseen`) — single `1.0`.
+    - `ch 217`: All cards already played (`self.played_mask`).
+    - `ch 218`: Which relative player (`Row 0=Me, 1=Next, 2=Across, 3=Prev`)
+      played the active `last_play` on the table, broadcast across all 13 columns.
+    - `ch 219`: Determining cards of `last_play` (excludes the non-determining
+      pair/single kicker in Full House / Four-of-a-Kind so local rank convs do
+      not mistake a high kicker for a high Pair/Single play)."""
     if player is None:
       player = (self.turn - 1) % 4
     obs = np.zeros((self.IN_CHANNELS, 4, 13), dtype=np.float32)
@@ -441,6 +452,37 @@ class Big2(Game):
       if plane is not None:
         obs[7 + k] = plane
 
+    # ch 215 (largest card yet to be played) & ch 216 (largest unseen opponent card)
+    pm = self.played_mask
+    unseen = obs[1]
+    top_unplayed = -1
+    for c in range(51, -1, -1):
+      if pm[c % 4, c // 4] == 0.0:
+        obs[215, c % 4, c // 4] = 1.0
+        top_unplayed = c
+        break
+    if top_unplayed >= 0:
+      for c in range(top_unplayed, -1, -1):
+        if unseen[c % 4, c // 4] > 0.0:
+          obs[216, c % 4, c // 4] = 1.0
+          break
+
+    # ch 217: All cards already played
+    obs[217] = pm
+
+    # ch 218 (who played last_play) & ch 219 (determining cards of last_play)
+    if self.last_play is not None:
+      owner_offset = (self.last_player - player) % 4
+      obs[218, owner_offset, :] = 1.0
+      cards, ctype, key = self.last_play
+      if ctype == 5 and key[0] in (3, 4):
+        main_rank = key[1]
+        for c in cards:
+          if c // 4 == main_rank:
+            obs[219, c % 4, c // 4] = 1.0
+      else:
+        obs[219] = obs[2]
+
     return obs
 
   def normalized_board(self):
@@ -475,12 +517,19 @@ class Big2(Game):
     )
 
   @classmethod
-  def make_model(cls, out_dim=2):
-    return Big2Model(in_channels=cls.IN_CHANNELS, out_dim=out_dim)
+  def make_model(cls, in_channels=None, out_dim=2):
+    if in_channels is None:
+      in_channels = cls.IN_CHANNELS
+    return Big2Model(in_channels=in_channels, out_dim=out_dim)
 
   @classmethod
   def load_model_from_state_dict(cls, state_dict):
+    # Backward-compatibility shim for `in_channels` and `out_dim`:
+    # Reads `in_channels` from `layers.0.weight` (e.g. 215 for earlier checkpoints
+    # vs 220 with the tactical summary planes) so older and newer models can be
+    # loaded and pitted against each other in `play_models`.
+    in_channels = state_dict["layers.0.weight"].shape[1]
     out_dim = state_dict["layers.10.weight"].shape[0]
-    model = cls.make_model(out_dim=out_dim)
+    model = cls.make_model(in_channels=in_channels, out_dim=out_dim)
     load_state_dict(model, state_dict)
     return model
