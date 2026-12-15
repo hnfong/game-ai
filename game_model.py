@@ -714,7 +714,7 @@ def make_evaluator(model):
 
 def train(game_cls=Connect4, out_path: str = None):
   game_in_ch = getattr(game_cls, "IN_CHANNELS", 1)
-  in_ch = int(os.environ.get("C4_IN_CHANNELS", str(game_in_ch)))
+  in_ch = int(os.environ.get("GMAI_IN_CHANNELS", str(game_in_ch)))
   if hasattr(game_cls, "make_model"):
     try:
       model = game_cls.make_model(in_channels=in_ch)
@@ -735,14 +735,14 @@ def train(game_cls=Connect4, out_path: str = None):
       opt.step()
       return loss
 
-  train_mcts_sims = int(os.environ.get("C4_TRAIN_MCTS_SIMS", str(game_cls.TRAIN_MCTS_SIMS)))
-  train_temp = float(os.environ.get("C4_TRAIN_TEMP", str(game_cls.TRAIN_TEMPERATURE)))
-  buffer_cap = int(os.environ.get("C4_BUFFER_CAP", str(game_cls.TRAIN_BUFFER_CAP)))
-  updates_per_step = int(os.environ.get("C4_UPDATES_PER_STEP", str(game_cls.TRAIN_UPDATES_PER_STEP)))
-  batch_size = int(os.environ.get("C4_BATCH_SIZE", str(getattr(game_cls, "TRAIN_BATCH_SIZE", 512))))
-  parallel_selfplay = int(os.environ.get("C4_PARALLEL_SELFPLAY", str(getattr(game_cls, "TRAIN_PARALLEL_SELFPLAY", 4))))
-  prewarm_games = int(os.environ.get("C4_PREWARM_GAMES", str(game_cls.TRAIN_PREWARM_GAMES)))
-  rewind_depth = int(os.environ.get("C4_ENDGAME_REWIND", str(getattr(game_cls, "ENDGAME_REWIND_DEPTH", 1))))
+  train_mcts_sims = int(os.environ.get("GMAI_TRAIN_MCTS_SIMS", str(game_cls.TRAIN_MCTS_SIMS)))
+  train_temp = float(os.environ.get("GMAI_TRAIN_TEMP", str(game_cls.TRAIN_TEMPERATURE)))
+  buffer_cap = int(os.environ.get("GMAI_BUFFER_CAP", str(game_cls.TRAIN_BUFFER_CAP)))
+  updates_per_step = int(os.environ.get("GMAI_UPDATES_PER_STEP", str(game_cls.TRAIN_UPDATES_PER_STEP)))
+  batch_size = int(os.environ.get("GMAI_BATCH_SIZE", str(getattr(game_cls, "TRAIN_BATCH_SIZE", 512))))
+  parallel_selfplay = int(os.environ.get("GMAI_PARALLEL_SELFPLAY", str(getattr(game_cls, "TRAIN_PARALLEL_SELFPLAY", 4))))
+  prewarm_games = int(os.environ.get("GMAI_PREWARM_GAMES", str(game_cls.TRAIN_PREWARM_GAMES)))
+  rewind_depth = int(os.environ.get("GMAI_ENDGAME_REWIND", str(getattr(game_cls, "ENDGAME_REWIND_DEPTH", 1))))
 
   # Rolling Replay Buffer (`X_buf`, `Y_buf`):
   # Why use a replay buffer instead of training only on the games just played in
@@ -856,7 +856,7 @@ def train(game_cls=Connect4, out_path: str = None):
       loss = _jit_step(Tensor(X_buf[idx]), Tensor(Y_buf[idx]))
     return loss
 
-  train_steps = int(os.environ.get("C4_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
+  train_steps = int(os.environ.get("GMAI_TRAIN_STEPS", str(game_cls.TRAIN_STEPS)))
   model_path = out_path if out_path is not None else getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
   for i in (t:=trange(train_steps)):
     GlobalCounters.reset()   # NOTE: this makes it nice for DEBUG=2 timing
@@ -879,7 +879,7 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
   def _parse_spec(spec: str):
     if ":mcts" in spec:
       base, _, rest = spec.partition(":mcts")
-      sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("C4_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
+      sims = int(rest.lstrip("=")) if rest.lstrip("=") else int(os.environ.get("GMAI_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
       return spec, load_model(base, game_cls=game_cls), sims
     return spec, load_model(spec, game_cls=game_cls), 0
 
@@ -1016,7 +1016,7 @@ def play_models(model1_path: str, model2_path: str, n_games: int = 100, eps: flo
 def run(model_path: str = None, game_cls=Connect4):
   if model_path is None:
     model_path = getattr(game_cls, "MODEL_PATH", CONNECT4_MODEL_PATH)
-  mcts_sims = int(os.environ.get("C4_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
+  mcts_sims = int(os.environ.get("GMAI_MCTS_SIMS", str(game_cls.PLAY_MCTS_SIMS)))
   if ":mcts" in model_path:
     model_path, _, rest = model_path.partition(":mcts")
     mcts_sims = int(rest.lstrip("=")) if rest.lstrip("=") else game_cls.PLAY_MCTS_SIMS
