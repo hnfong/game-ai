@@ -5,7 +5,11 @@ web:
 	uv run python export_big2_wasm.py $(WEB_MODEL)
 	rm -f web/big2_ai_generated.c
 
-# Sync web/ into docs/ (GitHub Pages serves docs/ at https://hnfong.github.io/game-ai/)
+# Sync web/ into docs/ (served at https://hnfong.github.io/game-ai/).
+# NOTE: the directory name "docs" is a hardcoded GitHub Pages convention —
+# the Pages settings only offer "branch root" or "/docs" as source folders,
+# so don't rename it. GitHub Pages must be enabled in repo settings
+# (Settings -> Pages -> Deploy from a branch -> main -> /docs).
 pages:
 	cp web/index.html web/webbig2.html web/big2_ai.wasm docs/
 
