@@ -1,9 +1,13 @@
 WEB_MODEL ?= big2.model.safetensors
 
-.PHONY: web
+.PHONY: web pages
 web:
 	uv run python export_big2_wasm.py $(WEB_MODEL)
 	rm -f web/big2_ai_generated.c
+
+# Sync web/ into docs/ (GitHub Pages serves docs/ at https://hnfong.github.io/game-ai/)
+pages:
+	cp web/index.html web/webbig2.html web/big2_ai.wasm docs/
 
 connect4.model.safetensors:
 	uv run python train connect4

@@ -32,8 +32,9 @@ Currently implemented games:
 | `game_model.py` | Game-agnostic search (MCTS + minimax bound propagation + 1/2-ply leaf DFS), batched 1-ply self-play, $K$-ply endgame rewind, replay-buffer training loop, CLI interactive play, and model-vs-model arena. |
 | `big2_ui.py` | Standalone Python `tkinter` desktop GUI for playing Big 2 against 3 AI players (`Reveal AI`, `AI Hint`, score & trick log). |
 | `export_big2_wasm.py` | Compiles `Big2Model` + `.safetensors` weights into a standalone WebAssembly module (`web/big2_ai.wasm`) using Tinygrad's `CPU` (`ClangRenderer`) C codegen + `clang --target=wasm32`. |
-| `Makefile` | `make web` target to re-export `web/big2_ai.wasm` from the latest model checkpoint. |
+| `Makefile` | `make web` target to re-export `web/big2_ai.wasm` from the latest model checkpoint; `make pages` syncs `web/` into `docs/`. |
 | `web/` | **`webbig2`** (`web/index.html` + `web/big2_ai.wasm`) — browser UI running AI inference locally in WebAssembly with zero external JS/npm dependencies. |
+| `docs/` | Copy of `web/` served by GitHub Pages at <https://hnfong.github.io/game-ai/> (regenerate with `make pages`). |
 
 ---
 
