@@ -8,6 +8,8 @@ Mainly for me to explore and try out MCTS/CNN game AIs.
 
 I do not assume moral responsibility for anything in this repo.
 
+Big2 on web can be found here: https://hnfong.github.io/game-ai/webbig2.html
+
 ## Below are AI generated.
 
 A lightweight, hackable game-AI framework built with [tinygrad](https://github.com/tinygrad/tinygrad/) and NumPy.
